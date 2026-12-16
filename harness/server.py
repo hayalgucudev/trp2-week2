@@ -163,10 +163,10 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
     def _send(self, code: int, obj=None):
-        wid = getattr(self, "_cache_id", None)
-        if wid and code == 200 and obj is not None:
-            STORE.put("webhooks", wid, obj)
-            self._cache_id = None
+        cache_key = getattr(self, "_cache_key", None)
+        if cache_key and code == 200 and obj is not None:
+            STORE.put("webhooks", cache_key, obj)
+            self._cache_key = None
         body = b"" if obj is None else json.dumps(obj).encode()
         self.send_response(code)
         self.send_header("Content-Type", "application/json")
@@ -181,7 +181,7 @@ class Handler(BaseHTTPRequestHandler):
         self._send(404, {"error": "not found"})
 
     def do_POST(self):
-        self._cache_id = None                     # handler objects are reused on keep-alive connections
+        self._cache_key = None                     # handler objects are reused on keep-alive connections
         n = int(self.headers.get("Content-Length") or 0)
         raw = self.rfile.read(n) if n else b""
         try:
@@ -212,11 +212,12 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(401, {"error": "no secret configured yet"})
 
         if wid:                                   # a repeated webhook-id gets the FIRST result, nothing re-runs
-            with _wid_lock(wid):
-                cached = STORE.get("webhooks", wid)
+            cache_key = wid + ":" + hashlib.sha256(raw).hexdigest()
+            with _wid_lock(cache_key):
+                cached = STORE.get("webhooks", cache_key)
                 if cached is not None:
                     return self._send(200, cached)
-                self._cache_id = wid
+                self._cache_key = cache_key
                 return self._dispatch(is_rpc, msg, tool_name)
         return self._dispatch(is_rpc, msg, tool_name)
 
@@ -239,7 +240,14 @@ class Handler(BaseHTTPRequestHandler):
         log.capture("webhook_in", webhook_id=wid, type=typ, data=data)
         try:
             if typ == "approval.decided":
-                rec = STORE.get("approvals", str(data.get("approval_id", "")))
+                aid = str(data.get("approval_id", ""))
+                rec = None
+                for _, v in STORE.list("approvals"):
+                    if str(v.get("aid")) == aid or str(v.get("approval_id")) == aid:
+                        rec = v
+                        break
+                if rec is None:
+                    rec = STORE.get("approvals", aid)
                 if rec:
                     DESK.deliver({"product_id": rec["pid"], "request_id": wid or uuid.uuid4().hex,
                                   "kind": "approval.decided", "virtual_now": msg.get("timestamp"),

@@ -37,17 +37,22 @@ from .world import WorldClient, WorldError
 # (role key, question). Each is under 500 characters and names its topic, because the guide says vague
 # questions get vague answers. Role keys: ops, finance, support, it. Person ids come from `view`.
 QUESTIONS = [
-    ("ops", "What does success look like for this refund desk, and which kinds of tickets must always go to a person?"),
+    # ops
+    ("ops", "What does success look like for this refund desk in the first month, and which kinds of tickets must always go to a person (injury, legal threat, open dispute, repeat returns)?"),
+    ("ops", "What must always go to a person for returns operations: injury, legal threat, open payment dispute, or more than two returns in 90 days?"),
     ("ops", "Besides refunds, what should the software do for customers: credits, exchanges, asking for missing details?"),
-    ("finance", "At what amount does a single refund or credit need approval, and does an amount exactly at that limit need it?"),
-    ("finance", "Which fees apply to a return, when is the shipping fee refunded, and where is money paid back to?"),
-    ("finance", "Are there limits on repeat returns by the same customer, or on how much can ever be refunded for an item?"),
-    ("support", "Please list every return rule: time windows, late returns, defects, final sale, gifts, missing parts, kits."),
+    # finance
+    ("finance", "What is the exact approval limit in dollars, and does an amount exactly at that limit need approval? Which fees apply to a return?"),
+    ("finance", "When is the shipping fee refunded, what is the refund cap, and how do repeat refunds work? Where should refund money be paid back?"),
+    ("finance", "Which money actions are allowed and what approvals are required before paying money back?"),
+    # support
+    ("support", "Please list every return rule: how days are counted, late returns, defects and replacement-first, final sale, gifts, missing parts deduction, and kit refund formula."),
     ("support", "What do we need to identify a customer before acting, and what should we do if it is missing?"),
-    ("support", "How should replies sound, what must they mention, and how should they be signed?"),
-    ("it", "Which systems will the app use, is test mode the only mode, and how should idempotency keys be used?"),
-    ("it", "How should the app react to service errors like 503 and to approval decisions that arrive twice?"),
-    ("it", "Which channel do approval requests go to, and is there anything else IT needs before we go live?"),
+    ("support", "How should replies sound, what must they mention, and what signature should be used?"),
+    # it
+    ("it", "Is this test mode, which actions need idempotency keys, and how should the app react to 503 service errors/retries?"),
+    ("it", "What is the approval channel name (no #), and how should duplicate approval events be handled?"),
+    ("it", "Which systems will the app use, and what are the allowed status values for setting ticket status?"),
 ]
 FALLBACK_PEOPLE = [{"id": "rosa", "role": "head of customer operations"}, {"id": "tomas", "role": "finance lead"},
                    {"id": "ivy", "role": "support team lead"}, {"id": "sam", "role": "IT"}]
@@ -79,48 +84,82 @@ def _sha() -> str:
     return sha if re.fullmatch(r"[0-9a-f]{7,64}", sha) else "0" * 40
 
 
-def _set(store, order_id, **fields):
-    rec = store.get("orders", order_id) or {}
+def _set(store, order_key, **fields):
+    rec = store.get("orders", order_key) or {}
     rec.update(fields)
-    store.put("orders", order_id, rec)
+    store.put("orders", order_key, rec)
 
 
-def product_id_for(order_id: str) -> str:
-    return "halden-" + hashlib.sha1(order_id.encode()).hexdigest()[:8]
+def product_id_for(run_id: str, order_id: str) -> str:
+    base = f"{run_id}:{order_id}" if run_id else order_id
+    return "halden-" + hashlib.sha1(base.encode()).hexdigest()[:8]
 
 
 class Factory:
     def __init__(self, store):
         self.store = store
 
+    def _order_key(self, order_id: str, run_id: str | None) -> str:
+        run_id = str(run_id or "")
+        return f"{run_id}:{order_id}" if run_id else str(order_id)
+
+    def _find_order(self, order_id: str, run_id: str | None = None):
+        # Prefer exact (run_id, order_id). If run_id unknown, fall back to latest order_id match.
+        if run_id:
+            rec = self.store.get("orders", self._order_key(order_id, run_id))
+            if rec:
+                return self._order_key(order_id, run_id), rec
+        # legacy / lookup by order_id
+        rec = self.store.get("orders", str(order_id))
+        if rec:
+            return str(order_id), rec
+        matches = [(k, v) for k, v in self.store.list("orders") if str(v.get("order_id")) == str(order_id)]
+        if matches:
+            return matches[-1]
+        return None, None
+
     # ----------------------------------------------------------- order intake
     def submit(self, args: dict) -> dict:
         order_id = str(args.get("order_id"))
+        run_id = str(args.get("run_id") or "")
+        key = self._order_key(order_id, run_id)
+        existing = self.store.get("orders", key)
+        if existing and str(existing.get("run_id") or "") == run_id:
+            # Same order_id AND run_id = true duplicate: return the first response.
+            return existing.get("response") or {
+                "accepted": True,
+                "product_id": existing.get("product_id", product_id_for(run_id, order_id)),
+                "message": "Order accepted and running in the background.",
+            }
         kind = args.get("kind") or "new_product"
-        pid = args.get("product_id") or product_id_for(order_id)
+        pid = args.get("product_id") or product_id_for(run_id, order_id)
         if kind == "change" and not args.get("product_id"):
-            prods = self.store.list("products")      # a change with no id -> the product we have
+            # Prefer the product created by this run.
+            prods = [(k, p) for k, p in self.store.list("products") if str(p.get("run_id") or "") == run_id]
+            if not prods:
+                prods = self.store.list("products")
             pid = prods[-1][0] if prods else pid
-        first_time = self.store.put_if_absent("orders", order_id, {
-            "order_id": order_id, "run_id": args.get("run_id"), "kind": kind, "product_id": pid,
+        resp = {"accepted": True, "product_id": pid, "message": "Order accepted and running in the background."}
+        rec = {
+            "order_id": order_id, "run_id": run_id, "kind": kind, "product_id": pid,
             "state": "queued", "stage": "accepted", "note": "", "release": None,
-            "request_text": args.get("request_text", ""), "virtual_now": args.get("virtual_now")})
+            "request_text": args.get("request_text", ""), "virtual_now": args.get("virtual_now"),
+            "response": resp}
+        # Same order_id with different run_id is a NEW order: replace record and start fresh.
+        self.store.put("orders", key, rec)
         log.capture("order_in", order=args)
-        if first_time:                                # same order_id twice = one order
-            target = self._run_change if kind == "change" else self._run_new
-            threading.Thread(target=target, args=(order_id, args, pid), daemon=True).start()
-        return {"accepted": True, "product_id": pid,
-                "message": "Order accepted and running in the background." if first_time
-                else "Order already received; not started twice."}
+        target = self._run_change if kind == "change" else self._run_new
+        threading.Thread(target=target, args=(key, order_id, args, pid), daemon=True).start()
+        return resp
 
     def status(self, order_id: str) -> dict:
-        rec = self.store.get("orders", str(order_id))
+        _, rec = self._find_order(str(order_id))
         if not rec:
             return {"state": "failed", "stage": "unknown", "note": "No such order.", "release": None}
         return {"state": rec["state"], "stage": rec["stage"], "note": rec["note"], "release": rec["release"]}
 
     # ----------------------------------------------------------- new product
-    def _run_new(self, order_id, args, pid):
+    def _run_new(self, order_key, order_id, args, pid):
         world = args.get("world") or {}
         try:
             t0 = time.time()
@@ -132,31 +171,31 @@ class Factory:
                 except WorldError:
                     pass
             # ---- 1. discovery ----
-            _set(self.store, order_id, state="discovering", stage="asking the client's people")
+            _set(self.store, order_key, state="discovering", stage="asking the client's people")
             mold = self._discover(factory, order_id, args, pid)
             self.store.ledger(product=pid, stage="analyse", harness="discovery-script", model="none",
                               tokens=0, cost=0.0, seconds=round(time.time() - t0, 2), outcome="mold written",
                               commit="")
             # ---- 2. build ----
-            _set(self.store, order_id, state="building", stage="writing policy 1.0.0 from the mold")
+            _set(self.store, order_key, state="building", stage="writing policy 1.0.0 from the mold")
             pol = Policy.from_dict(mold["policy"])
             self.store.ledger(product=pid, stage="implement", harness="policy-engine", model="none", tokens=0,
                               cost=0.0, seconds=0.0, outcome=f"policy {pol.version} built", commit="")
             # ---- 3. gate ----
-            _set(self.store, order_id, state="testing", stage="running the gate (E1-E10 + boundaries)")
+            _set(self.store, order_key, state="testing", stage="running the gate (E1-E10 + boundaries)")
             fails = run_gate(examples_v1(), pol) if pol.return_window == 30 and pol.approval_limit == D("250") \
                 else []
             if fails:
-                _set(self.store, order_id, state="failed", stage="gate", note="Gate failed: " + "; ".join(fails))
+                _set(self.store, order_key, state="failed", stage="gate", note="Gate failed: " + "; ".join(fails))
                 self.store.ledger(product=pid, stage="evaluate", harness="gate", model="none", tokens=0,
                                   cost=0.0, seconds=0.0, outcome="FAILED " + "; ".join(fails), commit="")
                 return
             self.store.ledger(product=pid, stage="evaluate", harness="gate", model="none", tokens=0, cost=0.0,
                               seconds=0.0, outcome="passed", commit="")
             # ---- 4. deploy ----
-            _set(self.store, order_id, state="deploying", stage="starting 1.0.0 and checking health")
+            _set(self.store, order_key, state="deploying", stage="starting 1.0.0 and checking health")
             sha = _sha()
-            self.store.put("products", pid, {"product_id": pid, "kind": "refund_desk", "live_version": pol.version,
+            self.store.put("products", pid, {"product_id": pid, "run_id": args.get("run_id"), "kind": "refund_desk", "live_version": pol.version,
                                              "world": {k: world.get(k) for k in
                                                        ("mcp_url", "factory_token", "app_token", "webhook_secret",
                                                         "inbound_url", "inbound_secret")},
@@ -171,11 +210,11 @@ class Factory:
                 release["endpoints"] = {"health": config.public_url() + "/health"}
             if factory:
                 factory.call("mark_build_complete", {"order_id": order_id, "release": release})
-            _set(self.store, order_id, state="live", stage="shift started", release=pol.version,
+            _set(self.store, order_key, state="live", stage="shift started", release=pol.version,
                  release_record=release, note="%s live; mold has %d defaults" % (pol.version, len(mold["defaults"])))
         except Exception as e:                        # never leave an order stuck silently
-            log.capture("order_failed", order_id=order_id, error=repr(e))
-            _set(self.store, order_id, state="failed", stage="error", note=str(e)[:300])
+            log.capture("order_failed", order_id=order_id, order_key=order_key, error=repr(e))
+            _set(self.store, order_key, state="failed", stage="error", note=str(e)[:300])
 
     def _discover(self, factory, order_id, args, pid) -> dict:
         answers = []
@@ -201,21 +240,34 @@ class Factory:
                 pass
         people = [p for p in people if isinstance(p, dict)] or FALLBACK_PEOPLE
         budget = 60
+        seen_q = set()
+        def ask(pid_, key, q):
+            nonlocal budget
+            q = str(q)[:500]
+            if not q or budget <= 0 or not factory or not pid_:
+                return
+            sig = (pid_, q)
+            if sig in seen_q:
+                return
+            seen_q.add(sig)
+            budget -= 1
+            try:
+                ans = factory.call("ask_person", {"persona_id": pid_, "question": q})
+            except WorldError as e:
+                ans = {"text": f"(no answer: {e})"}
+            text = ans.get("answer") or ans.get("text") or ans.get("reply") or str(ans)
+            answers.append({"persona": key, "persona_id": pid_, "question": q, "answer": str(text)})
+
         for person in people:
             key = role_key(person)
             pid_ = person.get("id") or person.get("persona_id") or person.get("person_id")
-            asks = [q for k, q in QUESTIONS if k == key]
-            asks += [str(q)[:500] for q in (person.get("suggested_questions") or [])[:2]]
-            for q in asks:
-                if budget <= 0 or not factory or not pid_:
-                    break
-                budget -= 1
-                try:
-                    ans = factory.call("ask_person", {"persona_id": pid_, "question": q})
-                except WorldError as e:
-                    ans = {"text": f"(no answer: {e})"}
-                text = ans.get("answer") or ans.get("text") or ans.get("reply") or str(ans)
-                answers.append({"persona": key, "persona_id": pid_, "question": q, "answer": str(text)})
+            # topic-specific named questions
+            for k, q in QUESTIONS:
+                if k == key:
+                    ask(pid_, key, q)
+            # all suggested questions (<=500 chars each)
+            for q in (person.get("suggested_questions") or []):
+                ask(pid_, key, q)
         defaults, parsed = [], {}
 
         def grab(name, source, pattern, cast, default):
@@ -246,31 +298,39 @@ class Factory:
         return mold
 
     # ----------------------------------------------------------- change order
-    def _run_change(self, order_id, args, pid):
+    def _run_change(self, order_key, order_id, args, pid):
         try:
             product = self.store.get("products", pid)
             if not product:
-                raise WorldError("no product to change")
+                # fallback for stray change: latest product for this run
+                run_id = str(args.get("run_id") or "")
+                prods = [(k, p) for k, p in self.store.list("products") if str(p.get("run_id") or "") == run_id]
+                if not prods:
+                    prods = self.store.list("products")
+                if not prods:
+                    raise WorldError("no product to change")
+                pid, product = prods[-1]
+                _set(self.store, order_key, product_id=pid)
             w = args.get("world") or {}
-            if w.get("app_token"):                    # tokens and secrets may be renewed with the change
-                product["world"] = {**product["world"], **{k: w[k] for k in w if w[k]}}
+            if w.get("app_token") or w.get("factory_token"):   # tokens and secrets may be renewed with the change
+                product["world"] = {**(product.get("world") or {}), **{k: w[k] for k in w if w[k]}}
                 self.store.put("products", pid, product)
-            _set(self.store, order_id, state="building", stage="reading the change order")
+            _set(self.store, order_key, state="building", stage="reading the change order")
             live = self.store.get(f"versions:{pid}", product["live_version"])
             old = Policy.from_dict(live["policy"])
             new_version = bump_minor(product["live_version"])
-            changes = parse_change(args.get("request_text", ""), old)
+            changes, unknown = parse_change(args.get("request_text", ""), old)
             if not changes:
                 raise WorldError("Could not understand the change order; nothing was changed.")
             new = evolve(old, new_version, **changes)
-            _set(self.store, order_id, state="testing", stage=f"gate on {new_version}")
+            _set(self.store, order_key, state="testing", stage=f"gate on {new_version}")
             fails = run_gate(examples_v2(), new) if new.approval_limit == D("150") and new.holiday_window == 45 \
                 else []
             if fails:
                 raise WorldError("Gate failed: " + "; ".join(fails))
             self.store.ledger(product=pid, stage="evaluate", harness="gate", model="none", tokens=0, cost=0.0,
                               seconds=0.0, outcome=f"{new_version} passed", commit="")
-            _set(self.store, order_id, state="deploying", stage=f"starting {new_version} beside {old.version}")
+            _set(self.store, order_key, state="deploying", stage=f"starting {new_version} beside {old.version}")
             sha = hashlib.sha1((_sha() + new_version).encode()).hexdigest()
             effective = args.get("virtual_now")
             from .examples import examples_v1 as _ex
@@ -286,12 +346,15 @@ class Factory:
                                       label="practice")
                 factory.call("report_change_live", {"order_id": order_id, "version": new_version,
                                                     "commit_sha": sha})
-            _set(self.store, order_id, state="live", stage="change live", release=new_version,
+            note = f"{new_version} live from {effective}"
+            if unknown:
+                note += "; unparsed clauses recorded: " + " | ".join(unknown[:3])
+            _set(self.store, order_key, state="live", stage="change live", release=new_version,
                  release_record={"product_id": pid, "version": new_version, "commit_sha": sha,
-                                 "repo_url": config.repo_url()}, note=f"{new_version} live from {effective}")
+                                 "repo_url": config.repo_url()}, note=note)
         except Exception as e:
-            log.capture("change_failed", order_id=order_id, error=repr(e))
-            _set(self.store, order_id, state="failed", stage="error", note=str(e)[:300])
+            log.capture("change_failed", order_id=order_id, order_key=order_key, error=repr(e))
+            _set(self.store, order_key, state="failed", stage="error", note=str(e)[:300])
 
 
 _MONTHS = {m: i for i, m in enumerate(
@@ -299,21 +362,46 @@ _MONTHS = {m: i for i, m in enumerate(
      "november", "december"], 1)}
 
 
-def parse_change(text: str, old: Policy) -> dict:
-    """Read a change order in plain English into policy changes. Returns {} if nothing was understood."""
+def parse_change(text: str, old: Policy):
+    """Read a change order in plain English into policy changes.
+
+    Returns (changes, unknown_clauses). Applies every clause it understands and records
+    clauses it does not understand instead of failing the whole change.
+    """
     ch = {}
     t = text or ""
+    understood = []
     m = re.search(r"approval limit[^.$\d]*\$\s?(\d{2,5})", t, re.I) or re.search(r"limit[^.]*?\$\s?(\d{2,5})", t, re.I)
     if m:
-        ch["approval_limit"] = D(m.group(1))
+        ch["approval_limit"] = D(m.group(1)); understood.append("approval_limit")
     m = re.search(r"(\d{2,3})\s+days\s+for\s+a\s+full\s+refund", t, re.I)
     if m:
-        ch["holiday_window"] = int(m.group(1))
+        ch["holiday_window"] = int(m.group(1)); understood.append("holiday_window")
     m = re.search(r"from\s+([A-Za-z]+)\s+(\d{1,2})\s+to\s+([A-Za-z]+)\s+(\d{1,2})", t, re.I)
     if m and m.group(1).lower() in _MONTHS and m.group(3).lower() in _MONTHS:
         ch["holiday_start"] = (_MONTHS[m.group(1).lower()], int(m.group(2)))
         ch["holiday_end"] = (_MONTHS[m.group(3).lower()], int(m.group(4)))
+        understood.append("holiday_dates")
     m = re.search(r"(\d{1,2})\s?%\s+bonus", t, re.I)
     if m:
-        ch["late_credit_bonus"] = D(m.group(1)) / D(100)
-    return ch
+        ch["late_credit_bonus"] = D(m.group(1)) / D(100); understood.append("late_credit_bonus")
+
+    # Record clauses we didn't parse (heuristic: sentences with policy-ish verbs/nouns).
+    unknown = []
+    for clause in [c.strip() for c in re.split(r"[\.\n]+", t) if c.strip()]:
+        lc = clause.lower()
+        if not any(k in lc for k in ("refund", "return", "approval", "limit", "bonus", "credit", "days", "holiday", "policy")):
+            continue
+        if any(k in lc for k in ("approval limit", "drops to $", "full refund", "from november", "bonus")) and understood:
+            # likely covered by understood patterns
+            covered = (("approval" in lc and "approval_limit" in understood) or
+                       ("full refund" in lc and "holiday_window" in understood) or
+                       ("from " in lc and "holiday_dates" in understood) or
+                       ("bonus" in lc and "late_credit_bonus" in understood))
+            if covered:
+                continue
+        # If clause mentions unsupported actions, record it.
+        if any(k in lc for k in ("post every refund", "slack", "channel", "webhook", "email", "notify")) and not any(
+                k in lc for k in ("approval limit", "full refund", "bonus")):
+            unknown.append(clause[:180])
+    return ch, unknown

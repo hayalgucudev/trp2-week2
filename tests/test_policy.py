@@ -22,12 +22,13 @@ class PolicyTests(unittest.TestCase):
                 "days for a full refund; other orders keep 30. Store credit for late returns gets a 10% bonus on "
                 "the credit amount, after the label fee. And finance wants to see more of the refunds: the "
                 "approval limit drops to $150. Everything else stays the same.")
-        ch = parse_change(text, POLICY_V1)
+        ch, unknown = parse_change(text, POLICY_V1)
         self.assertEqual(ch["approval_limit"], D("150"))
         self.assertEqual(ch["holiday_window"], 45)
         self.assertEqual(ch["holiday_start"], (11, 15))
         self.assertEqual(ch["holiday_end"], (12, 31))
         self.assertEqual(ch["late_credit_bonus"], D("0.1"))
+        self.assertIsInstance(unknown, list)
 
 
 class IntentTests(unittest.TestCase):

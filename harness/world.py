@@ -46,12 +46,34 @@ ALIASES = {
     "message": ["message", "body", "text", "content", "reply"],
     "status": ["status", "state"],
     "channel": ["channel", "channel_id", "room"],
-    "summary": ["summary", "description", "text", "message", "reason"],
+    "summary": ["summary", "description", "text", "message", "reason", "subject", "reason"],
     "reason": ["reason", "note", "memo", "why"],
+    "subject": ["subject", "summary", "title", "text"],
+    "query": ["query", "q", "search", "text"],
+    "page": ["page", "page_id", "id", "pageId"],
+    "page_id": ["page_id", "page", "id"],
     "note": ["note", "body", "text", "message", "content"],
     "text": ["text", "message", "body", "content"],
     "persona_id": ["persona_id", "person", "persona", "person_id"],
     "question": ["question", "text", "message", "q"],
+}
+
+# When a tool name doesn't exist in the world, try these alternates (in order).
+TOOL_ALTS = {
+    "payments_get_order": ["payments_get", "orders_get"],
+    "payments_find_orders": ["orders_search"],
+    "helpdesk_customer_returns": [],
+    "helpdesk_note": [],
+    "payments_credit": ["payments_issue_credit"],
+    "payments_label": [],
+    "payments_exchange": [],
+    "payments_replacement": [],
+}
+
+STATUS_MAP = {
+    "waiting_on_customer": ["waiting_on_customer", "pending", "open"],
+    "with_person": ["with_person", "pending", "open"],
+    "solved": ["solved", "closed", "resolved"],
 }
 
 
@@ -70,6 +92,53 @@ def _text_of(result: dict):
         return json.loads(joined)
     except ValueError:
         return {"text": joined}
+
+
+def _looks_unavailable(obj, depth: int = 0) -> bool:
+    """Detect outage envelopes that may arrive inside an HTTP/MCP 'ok' response.
+
+    The world sometimes answers HTTP 200 / {"ok": true} but the *payload* says
+    data.status == "unavailable" or response.status == 503. Such an answer is a
+    retryable outage, never a successful tool result (and never a completed write).
+    """
+    if not isinstance(obj, dict) or depth > 6:
+        return False
+    status = obj.get("status")
+    if status == 503 or str(status).lower() in ("unavailable", "service_unavailable"):
+        return True
+    err = obj.get("error")
+    if isinstance(err, dict):
+        if str(err.get("code", "")).lower() in ("unavailable", "service_unavailable", "503"):
+            return True
+        if str(err.get("message", "")).lower().startswith("503"):
+            return True
+    elif str(err).lower() in ("unavailable", "service_unavailable", "503"):
+        return True
+    for key in ("data", "response", "result"):
+        child = obj.get(key)
+        if isinstance(child, dict) and _looks_unavailable(child, depth + 1):
+            return True
+    return False
+
+
+def unwrap(obj):
+    """Unwrap common SimHours/world envelopes so callers see the payload."""
+    if not isinstance(obj, dict):
+        return obj
+    # Envelope like {ok, data:{status,response,...}, error, grade}
+    if isinstance(obj.get("data"), dict) and any(k in obj["data"] for k in ("response", "status", "tool", "replayed")):
+        obj = {**obj["data"], **{k: v for k, v in obj.items() if k not in ("data",)}}
+    # Envelope like {status, response:{...}, tool}
+    if isinstance(obj.get("response"), dict):
+        inner = obj["response"]
+        # preserve useful top-level fields if missing inside
+        for k in ("text", "ticket_id", "order_id", "id"):
+            if k in obj and k not in inner:
+                inner = {**inner, k: obj[k]}
+        return inner
+    if isinstance(obj.get("result"), dict) and "response" not in obj:
+        return obj["result"]
+    return obj
 
 
 class WorldClient:
@@ -154,9 +223,16 @@ class WorldClient:
         names = self.tools()
         if tool in names or not names:
             return tool
+        # Only map when the exact requested name is NOT accepted by the world.
         for n in names:                      # allow prefixes like "helpdesk.get_ticket"
             if n.endswith(tool) or n.replace(".", "_").replace("-", "_").endswith(tool):
                 return n
+        for alt in TOOL_ALTS.get(tool, []):
+            if alt in names:
+                return alt
+            for n in names:
+                if n.endswith(alt) or n.replace(".", "_").replace("-", "_").endswith(alt):
+                    return n
         return tool
 
     def _adapt(self, tool: str, args: dict) -> dict:
@@ -175,6 +251,16 @@ class WorldClient:
                     break
             else:
                 log.capture("arg_dropped", tool=tool, arg=k, accepted=list(props))
+        # Coerce enum values only when the exact value is NOT accepted by schema.
+        for k, v in list(out.items()):
+            spec = props.get(k) or {}
+            enum = spec.get("enum")
+            if isinstance(enum, list) and v not in enum:
+                for cand in STATUS_MAP.get(str(v), []):
+                    if cand in enum:
+                        log.capture("arg_coerced", tool=tool, arg=k, from_value=v, to_value=cand, enum=enum)
+                        out[k] = cand
+                        break
         return out
 
     # ---------------- the one function the rest of the code uses ----------------
@@ -196,7 +282,15 @@ class WorldClient:
                     real, send = tool, args
                 res = self._rpc("tools/call", {"name": real, "arguments": send})
                 out = _text_of(res)
-                is_err = isinstance(res, dict) and res.get("isError")
+                is_err = bool(isinstance(res, dict) and res.get("isError"))
+                if isinstance(out, dict) and out.get("ok") is False:
+                    is_err = True
+                # Outages may arrive INSIDE an "ok": true envelope. They must be
+                # retried, and a mutating call must never be recorded as done.
+                if _looks_unavailable(out):
+                    log.capture("world_call", world=self.label, tool=real, args=send, attempt=attempt,
+                                result=out, is_error=True, unavailable=True)
+                    raise WorldUnavailable(json.dumps(out)[:400])
                 text = json.dumps(out)[:400].lower()
                 log.capture("world_call", world=self.label, tool=real, args=send, attempt=attempt,
                             result=out, is_error=bool(is_err))
@@ -204,7 +298,7 @@ class WorldClient:
                     if "503" in text or "unavailable" in text or "try again" in text or "temporar" in text:
                         raise WorldUnavailable(text)
                     raise WorldError(f"{tool}: {text}")
-                return out
+                return unwrap(out)
             except WorldUnavailable as e:
                 log.capture("world_retry", world=self.label, tool=tool, attempt=attempt, why=str(e)[:200])
                 if time.time() + wait > deadline:

@@ -1,0 +1,1 @@
+{"ok": true, "data": {"status": "ok", "replayed": false, "response": {"returns": [{"id": "R1"}, {"id": "R2"}, {"id": "R3"}, {"id": "R4"}]}, "tool": "helpdesk_customer_returns"}, "error": null, "grade": null}

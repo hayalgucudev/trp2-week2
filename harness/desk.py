@@ -17,6 +17,7 @@ A SECOND KIND OF DELIVERY: approval.decided
 from __future__ import annotations
 
 import hashlib
+import re
 import threading
 import time
 from datetime import date, datetime, timedelta, timezone
@@ -37,6 +38,26 @@ CLAUSE = {
 
 
 # ---------------------------------------------------------------- tolerant readers
+def unwrap(d):
+    """Unwrap common MCP/world envelopes: {ok,data:{response:{...}}} / {result:{...}} / {response:{...}}."""
+    cur = d
+    seen = 0
+    while isinstance(cur, dict) and seen < 6:
+        seen += 1
+        # MCP-ish / world envelopes
+        if isinstance(cur.get("response"), dict):
+            cur = cur["response"]
+            continue
+        if isinstance(cur.get("data"), dict) and ("response" in cur.get("data") or "order" in cur.get("data") or "ticket" in cur.get("data")):
+            cur = cur["data"]
+            continue
+        if isinstance(cur.get("result"), dict) and len(cur) <= 3:
+            cur = cur["result"]
+            continue
+        break
+    return cur if isinstance(cur, dict) else (d if isinstance(d, dict) else {})
+
+
 def first(d, *names, default=None):
     """Return the first present key. The brief does not fix field names, so we accept several."""
     if not isinstance(d, dict):
@@ -99,17 +120,41 @@ def parse_bool(x) -> bool:
 
 
 def parse_order(raw: dict) -> dict:
-    o = raw.get("order") if isinstance(raw.get("order"), dict) else raw
+    o = unwrap(raw)
+    if isinstance(o.get("order"), dict):
+        o = o["order"]
+    # Some envelopes keep the actual order under response/order after unwrap.
+    if isinstance(o.get("response"), dict) and isinstance(o["response"].get("order"), dict):
+        o = o["response"]["order"]
     lines, ship_line_fee, ship_line_id = [], D("0"), None
-    for i, l in enumerate(first(o, "lines", "items", "line_items", default=[]) or []):
+    raw_lines = first(o, "lines", "items", "line_items", default=[]) or []
+    if isinstance(raw_lines, dict):
+        # dict may be keyed by line id or be a single line object
+        vals = list(raw_lines.values())
+        if vals and all(isinstance(v, dict) for v in vals):
+            raw_lines = vals
+        elif any(k in raw_lines for k in ("line_id", "id", "sku", "name", "paid", "price_paid")):
+            raw_lines = [raw_lines]
+        else:
+            raw_lines = vals
+    for i, l in enumerate(raw_lines):
+        if not isinstance(l, dict):
+            continue
         label = str(first(l, "name", "title", "item", "product", "description", "sku", default=""))
         lid = str(first(l, "line_id", "id", "sku", default=i))
         if "shipping" in label.lower() or "shipping" in lid.lower():     # shipping may be its own line
             ship_line_fee, ship_line_id = money(to_money(first(l, "paid", "price_paid", "amount", default=0))), lid
             continue
         parts = first(l, "kit_parts", "parts", "components", default=[]) or []
-        kit = [(str(first(p, "name", "title", "sku", default=f"part{j}")),
-                to_money(first(p, "list_price", "price", "list", default=0))) for j, p in enumerate(parts)]
+        if isinstance(parts, dict):
+            parts = list(parts.values())
+        kit = []
+        for j, p in enumerate(parts):
+            if isinstance(p, dict):
+                kit.append((str(first(p, "name", "title", "sku", default=f"part{j}")),
+                            to_money(first(p, "list_price", "price", "list", default=0))))
+            else:
+                kit.append((str(p), D("0")))
         lines.append(Line(
             id=lid, name=label,
             price_paid=money(to_money(first(l, "paid", "price_paid", "amount_paid", "price", "total", default=0))),
@@ -118,8 +163,15 @@ def parse_order(raw: dict) -> dict:
                                                   "refunded_amount", default=0))),
             kit_parts=kit))
     cust = first(o, "customer", "customer_email", "email")
-    email = str(first(cust, "email", default="") if isinstance(cust, dict) else (cust or "")).lower()
-    cust_id = str(first(cust, "id", "customer_id", default=email) if isinstance(cust, dict) else (cust or ""))
+    email = str(first(cust, "email", default="") if isinstance(cust, dict) else (cust if isinstance(cust, str) and "@" in cust else "")).lower()
+    cust_id = str(first(cust, "id", "customer_id", default="") if isinstance(cust, dict) else (cust if isinstance(cust, str) and "@" not in cust else ""))
+    # Prefer explicit top-level fields when present.
+    if isinstance(o.get("email"), str) and o.get("email"):
+        email = str(o["email"]).lower()
+    if not cust_id and isinstance(o.get("customer"), str) and "@" not in o.get("customer", ""):
+        cust_id = str(o["customer"])
+    if not cust_id:
+        cust_id = email
     ship = money(to_money(first(o, "shipping_fee", "shipping", "shipping_paid", default=0)))
     return {
         "id": str(first(o, "order_id", "id", "order_number", "number", default="")),
@@ -148,19 +200,46 @@ def ticket_email(t: dict) -> str:
     return str(e or "").lower()
 
 
-def count_returns(res) -> int:
+def parse_returns_count(res) -> int | None:
+    """Strictly read a returns count; return None when the result has no usable count.
+
+    Never silently turn an unrecognised/unavailable answer into zero: that would
+    decide a repeat-return case without data."""
+    if isinstance(res, bool):
+        return None
     if isinstance(res, int):
         return res
+    if isinstance(res, str) and res.strip().isdigit():
+        return int(res.strip())
     if isinstance(res, list):
         return len(res)
     if isinstance(res, dict):
-        for k in ("count", "total", "returns_count"):
-            if isinstance(res.get(k), int):
-                return res[k]
+        cur = unwrap(res)
+        for k in ("count", "total", "returns_count", "num_returns"):
+            v = cur.get(k)
+            if isinstance(v, bool):
+                continue
+            if isinstance(v, int):
+                return v
+            if isinstance(v, str) and v.strip().isdigit():
+                return int(v.strip())
         for k in ("returns", "items", "results"):
-            if isinstance(res.get(k), list):
-                return len(res[k])
-    return 0
+            v = cur.get(k)
+            if isinstance(v, list):
+                return len(v)
+            if isinstance(v, dict):
+                nested = parse_returns_count(v)
+                if nested is not None:
+                    return nested
+            if isinstance(v, int) and not isinstance(v, bool):
+                return v
+    return None
+
+
+def count_returns(res) -> int:
+    """Tolerant wrapper for offline replay only; the live desk uses the strict parser."""
+    n = parse_returns_count(res)
+    return n if n is not None else 0
 
 
 def pick_line(lines, text):
@@ -179,9 +258,42 @@ def pick_line(lines, text):
 def pick_part(line, text):
     if not line.kit_parts:
         return None
-    tw = words(text)
-    hits = [n for n, _ in line.kit_parts if words(n) & tw]
-    return hits[0] if len(hits) == 1 else None
+    t = (text or "").lower()
+    hits = []
+    for name, _ in line.kit_parts:
+        n = (name or "").strip()
+        if not n:
+            continue
+        nl = n.lower()
+        if re.search(r"\b" + re.escape(nl) + r"\b", t):
+            hits.append(name)
+        else:
+            nw = words(nl)
+            if nw and (nw & words(t)):
+                hits.append(name)
+    if not hits:
+        return None
+    if len(hits) == 1:
+        return hits[0]
+    # Disambiguate when multiple part names appear (e.g. "returning pan, keeping pot").
+    kept = []
+    returning = []
+    for name in hits:
+        nl = re.escape((name or "").lower())
+        near_keep = (re.search(r"\b(keep|keeping|kept|not returning|hang on to|holding on to)\b[^.\n]{0,50}\b" + nl + r"\b", t)
+                     or re.search(r"\b" + nl + r"\b[^.\n]{0,50}\b(keep|keeping|kept|not returning)\b", t))
+        near_return = (re.search(r"\b(return|returning|send back|sending back|send|sending)\b[^.\n]{0,50}\b" + nl + r"\b", t)
+                       or re.search(r"\b" + nl + r"\b[^.\n]{0,50}\b(return|returning|send back|sending back)\b", t))
+        if near_keep and not near_return:
+            kept.append(name)
+        if near_return and not near_keep:
+            returning.append(name)
+    remaining = [h for h in hits if h not in kept]
+    if len(remaining) == 1:
+        return remaining[0]
+    if len(returning) == 1:
+        return returning[0]
+    return None
 
 
 def h(s: str) -> str:
@@ -205,6 +317,24 @@ class Desk:
         self._locks = {}
         self._locks_guard = threading.Lock()
 
+    def _parse_dt(self, s):
+        if not s:
+            return None
+        txt = str(s).strip()
+        if not txt:
+            return None
+        try:
+            if len(txt) == 10:
+                # Treat date-only as start of day in policy TZ.
+                return datetime.fromisoformat(txt).replace(tzinfo=_tz())
+            dt = datetime.fromisoformat(txt.replace("Z", "+00:00"))
+            if dt.tzinfo is None:
+                # Naive timestamps are interpreted as US Eastern (scenario TZ).
+                dt = dt.replace(tzinfo=_tz())
+            return dt.astimezone(timezone.utc)
+        except Exception:
+            return None
+
     # ----- versions -----
     def policy_for(self, pid: str, vnow: str | None):
         """Pick the policy version in force at the ticket's VIRTUAL time.
@@ -212,10 +342,19 @@ class Desk:
         versions = [v for _, v in self.store.list(f"versions:{pid}") if v.get("status") == "live"]
         if not versions:
             return None, None
-        versions.sort(key=lambda v: (v.get("effective_at") or "", v["policy"]["version"]))
+        def key(v):
+            eff = self._parse_dt(v.get("effective_at"))
+            # None effective_at means "from start".
+            return (eff or datetime.min.replace(tzinfo=timezone.utc), str(v["policy"].get("version", "")))
+        versions.sort(key=key)
         chosen = versions[0]
+        vnow_dt = self._parse_dt(vnow)
         for v in versions:
-            if not vnow or not v.get("effective_at") or str(v["effective_at"])[:19] <= str(vnow)[:19]:
+            eff = self._parse_dt(v.get("effective_at"))
+            if eff is None:
+                chosen = v
+                continue
+            if vnow_dt is None or vnow_dt >= eff:
                 chosen = v
         return Policy.from_dict(chosen["policy"]), chosen
 
@@ -299,7 +438,14 @@ class Desk:
         done = self.store.get("actions", k)
         if done is not None:
             return done["result"]
-        res = ctx.world.call(tool, {**args, "idempotency_key": key}, ctx.deadline)
+        try:
+            res = ctx.world.call(tool, {**args, "idempotency_key": key}, ctx.deadline)
+        except WorldError as e:
+            # Some tools are optional across worlds (e.g. notes/labels). If the tool doesn't exist, skip it.
+            if "unknown_tool" in str(e).lower() and tool in ("helpdesk_note", "payments_label", "payments_exchange", "payments_replacement", "helpdesk_customer_returns"):
+                res = {"skipped": True, "reason": str(e)[:200]}
+            else:
+                raise
         self.store.put("actions", k, {"tool": tool, "args": args, "result": res})
         return res
 
@@ -307,21 +453,26 @@ class Desk:
     def _ticket(self, ctx, pol, rid, vnow, payload):
         tid = str(first(payload, "ticket_id", "id", "ticket", default=rid))
         ticket = dict(payload)
-        try:
-            got = ctx.world.call("helpdesk_get_ticket", {"ticket_id": tid}, ctx.deadline)
-            if isinstance(got, dict):
-                inner = got.get("ticket") if isinstance(got.get("ticket"), dict) else got
-                ticket = {**inner, **payload}
-                if got.get("text"):                  # guide: read the TOP-LEVEL text field
-                    ticket["text"] = got["text"]
-                if got.get("replies"):
-                    ticket["messages"] = [r for r in got["replies"] if isinstance(r, dict)
-                                          and str(r.get("author", r.get("from", ""))).lower() in ("customer", "")]
-        except WorldUnavailable:
-            raise
-        except WorldError:
-            pass
+        got = ctx.world.call("helpdesk_get_ticket", {"ticket_id": tid}, ctx.deadline)
+        if isinstance(got, dict):
+            raw = got
+            got_u = unwrap(got)
+            inner = got_u.get("ticket") if isinstance(got_u.get("ticket"), dict) else got_u
+            ticket = {**inner, **payload}
+            # guide: read top-level text when present (also inside envelopes)
+            top_text = raw.get("text") or got_u.get("text")
+            if not top_text and isinstance(raw.get("data"), dict):
+                top_text = (raw["data"].get("response") or {}).get("text") or raw["data"].get("text")
+            if top_text:
+                ticket["text"] = top_text
+            replies = got_u.get("replies") or (raw.get("data", {}).get("response", {}) if isinstance(raw.get("data"), dict) else {}).get("replies")
+            if replies:
+                ticket["messages"] = [r for r in replies if isinstance(r, dict)
+                                      and str(r.get("author", r.get("from", ""))).lower() in ("customer", "")]
         text = ticket_text(ticket)
+        if not str(text).strip():
+            log.capture("missing_data", ticket_id=tid, field="ticket_text", raw=got if isinstance(got, dict) else str(got)[:500])
+            raise WorldUnavailable(f"empty ticket text for {tid}")
         th = h(text)
         seen = self.store.get("tickets", f"{ctx.pid}:{tid}:{th}")
         if seen:                                      # replay under a new request id: do nothing twice
@@ -331,22 +482,30 @@ class Desk:
         today = parse_date(vnow) or date.today()      # virtual time first; machine clock only as a last resort
 
         # ---- R9: who is this and which order? ----
+        # A definitive "no order for this customer" is R9 (ask, take no money action).
+        # A *failed* lookup (outage/error from payments_get_order) was already raised by
+        # _find_order, so it deferres instead of being mistaken for an unidentified customer.
         order = self._find_order(ctx, ticket, text, email)
-        if order is None or not order["lines"]:
-            return self._finish(ctx, tid, th, "ask_customer", pol, None, None, text, flags,
+        if order is None:
+            flags["identified"] = False
+            return self._finish(ctx, tid, th, None, pol, None, None, text, flags,
                                 Case(today, today, Line("?", "?", D("0")), identified=False))
+        if not order.get("lines"):
+            log.capture("missing_data", ticket_id=tid, field="order_lines", order_id=order.get("id"))
+            raise WorldUnavailable(f"order lines missing for {tid}")
         line = pick_line(order["lines"], text)
         if line is None:
             return self._ask_which_item(ctx, tid, th)
         delivered = order["delivered"] or today
-        returns = 0
-        try:
-            returns = count_returns(ctx.world.call(
-                "helpdesk_customer_returns", {"email": order.get("customer") or order["email"] or email, "days": 90}, ctx.deadline))
-        except WorldUnavailable:
-            raise
-        except WorldError:
-            pass
+        customer_id = order.get("customer") or order.get("email") or email
+        returns_raw = ctx.world.call(
+            "helpdesk_customer_returns", {"customer": customer_id, "email": customer_id, "days": 90}, ctx.deadline)
+        log.capture("customer_returns", ticket_id=tid, customer=customer_id, days=90, raw=returns_raw)
+        returns = parse_returns_count(returns_raw)
+        if returns is None:
+            log.capture("missing_data", ticket_id=tid, field="customer_returns", customer=customer_id,
+                        raw=returns_raw)
+            raise WorldUnavailable(f"returns count unavailable for {tid}")
         case = Case(
             today=today, delivered=delivered, line=line, identified=True, gift=order["gift"],
             shipping_fee=order["shipping_fee"], open_dispute=order["open_dispute"], recent_returns=returns,
@@ -360,19 +519,11 @@ class Desk:
         if isinstance(ref, dict):
             ref = first(ref, "id", "order_id", "number")
         if ref:
-            try:
-                return self._get_order(ctx, str(ref))
-            except WorldUnavailable:
-                raise
-            except WorldError:
-                pass                                   # unknown number: fall back to the email
+            # Never swallow errors from payments_get_order: an outage must defer the delivery.
+            return self._get_order(ctx, str(ref))
         if email:
-            try:
-                found = ctx.world.call("payments_find_orders", {"email": email}, ctx.deadline)
-            except WorldUnavailable:
-                raise
-            except WorldError:
-                return None
+            # A failed lookup must defer; only a definitive empty result means R9.
+            found = ctx.world.call("payments_find_orders", {"email": email}, ctx.deadline)
             items = found if isinstance(found, list) else first(found, "orders", "results", "items", default=[])
             items = items or []
             if len(items) == 1:
@@ -454,7 +605,10 @@ class Desk:
                              f"We can offer store credit of ${dec.total} or an exchange. Please reply with "
                              f"which you prefer.", f"Offered ${dec.total} credit or exchange.")
         if a == "exchange":
-            self.act(ctx, "payments_exchange", {"order_id": order["id"], "line_id": line.id},
+            # The live schema also requires `sku`; the adapter drops it when a world
+            # (like the practice world) does not accept it.
+            self.act(ctx, "payments_exchange", {"order_id": order["id"], "line_id": line.id,
+                                                "sku": line.name or line.id},
                      f"{tid}:{line.id}:exchange")
             return self._say(ctx, tid, th, "solved", dec, pol, note,
                              "We have set up your exchange (R2).", "Exchange created.")
@@ -466,7 +620,12 @@ class Desk:
 
     def _pay(self, ctx, tid, th, pol, order, line, dec, note, approved=False):
         kind = dec.action                                # refund | credit
-        args = {"order_id": order["id"], "line_id": line.id, "amount": out_amount(dec.amount)}
+        # Live schemas require a `reason` (and `customer` for credits). Fields a
+        # world does not accept are dropped by WorldClient._adapt, so sending the
+        # superset is safe for both the practice and live worlds.
+        args = {"order_id": order["id"], "line_id": line.id, "amount": out_amount(dec.amount),
+                "customer": order.get("customer") or order.get("email", ""),
+                "reason": f"{kind.title()} under {', '.join(dec.rules)} for ticket {tid}"}
         tool = "payments_refund" if kind == "refund" else "payments_credit"
         self.act(ctx, tool, args, f"{tid}:{line.id}:{kind}")
         if dec.shipping > 0 and kind == "refund":
@@ -495,11 +654,12 @@ class Desk:
         res = self.act(ctx, "teamchat_request_approval",
                        {"channel": "refund-approvals", "amount": out_amount(dec.total), "summary": summary}, akey)
         aid = str(first(res, "approval_id", "id", default=akey)) if isinstance(res, dict) else akey
-        self.store.put("approvals", aid, {
-            "state": "pending", "tid": tid, "th": th, "order": order, "line_id": line.id,
+        rec = {
+            "state": "pending", "aid": aid, "tid": tid, "th": th, "order": order, "line_id": line.id,
             "action": dec.action, "amount": str(dec.amount), "shipping": str(dec.shipping),
             "rules": dec.rules, "policy": pol.to_dict(), "pid": ctx.pid, "our_error": dec.our_error,
-            "days": dec.days, "window": dec.window})
+            "days": dec.days, "window": dec.window}
+        self.store.put("approvals", f"{ctx.pid}:{aid}", rec)
         self.act(ctx, "helpdesk_note", {"ticket_id": tid, "note":
                  f"Waiting for approval in refund-approvals: {summary}"}, f"{tid}:{th}:note")
         s = ("deferred", f"{dec.action.title()} of ${dec.total} is above ${pol.approval_limit}; "
@@ -522,11 +682,17 @@ class Desk:
         return self._approval_core(ctx, aid, approved, data.get("ticket_id"))
 
     def _approval_core(self, ctx, aid, approved, ticket_hint=None):
-        rec = self.store.get("approvals", aid)
+        key = f"{ctx.pid}:{aid}"
+        rec = self.store.get("approvals", key)
+        if rec is None:
+            # Backward-compat for old records keyed by aid only.
+            old = self.store.get("approvals", aid)
+            if old and str(old.get("pid")) == ctx.pid:
+                key, rec = aid, old
         if rec is None and ticket_hint:
             for k, v in self.store.list("approvals"):
-                if v["tid"] == str(ticket_hint) and v["state"] == "pending":
-                    aid, rec = k, v
+                if str(v.get("pid")) == ctx.pid and v.get("tid") == str(ticket_hint) and v.get("state") == "pending":
+                    key, rec = k, v
                     break
         if rec is None:
             return "handled", f"Approval {aid} is not one we are waiting for."
@@ -541,7 +707,7 @@ class Desk:
             dec = Decision(rec["action"], rec["rules"], D(rec["amount"]), D(rec["shipping"]),
                            needs_approval=True, days=rec["days"], window=rec["window"], our_error=rec["our_error"])
             rec["state"] = "approved" if approved else "rejected"
-            self.store.put("approvals", aid, rec)
+            self.store.put("approvals", key, rec)
             if approved:
                 return self._pay(ctx, tid, rec["th"] + "A", pol0, order, line, dec, [], approved=True)
             self.act(ctx, "helpdesk_note", {"ticket_id": tid, "note": "Approval was rejected; no money moved."},
@@ -552,7 +718,7 @@ class Desk:
         except Exception:
             self.store.delete("claims", claim)           # let a retry try again; money keys keep it safe
             rec["state"] = "pending"
-            self.store.put("approvals", aid, rec)
+            self.store.put("approvals", key, rec)
             raise
 
     # ----- polling: decisions are also read from teamchat_get_approval, so we never depend on a webhook -----
@@ -568,11 +734,14 @@ class Desk:
                 log.capture("poll_error", error=repr(e)[:300])
 
     def poll_once(self):
-        for aid, rec in self.store.list("approvals"):
+        for _, rec in self.store.list("approvals"):
             if rec.get("state") != "pending":
                 continue
             product = self.store.get("products", rec["pid"])
             if not product or not str(product["world"]["mcp_url"]).startswith("https://"):
+                continue
+            aid = str(rec.get("aid") or "")
+            if not aid:
                 continue
             ctx = Ctx(product, time.time() + 30)
             try:

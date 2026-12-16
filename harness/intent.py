@@ -22,10 +22,18 @@ def _has(pattern: str, text: str) -> bool:
 
 def classify(text: str) -> dict:
     t = text or ""
-    defective = _has(r"\b(leak\w*|broke\w*|broken|defect\w*|faulty|stopped working|doesn'?t work|"
-                     r"fell apart|ripped|malfunction\w*|cracked|damaged|dented|zipper (failed|broke))\b", t)
-    arrived_bad = _has(r"arrived\s+(\w+\s+){0,2}(cracked|damaged|broken|dented)|"
-                       r"(damaged|broken|cracked)\s+(on|in|during)\s+(arrival|transit|shipping)", t)
+    defective = _has(
+        r"\b("
+        r"leak\w*|broke\w*|broken|defect\w*|faulty|stopped working|doesn'?t work|didn'?t work|"
+        r"fell apart|ripped|malfunction\w*|cracked|damaged|dented|zipper (failed|broke)|"
+        r"split\w*|tore|torn|tear\w*|hole\w*|bent|snapped|peel(?:ed|ing)?|delaminat\w*|"
+        r"came apart|coming apart|frayed|won'?t turn on|would not turn on|burst|melted|"
+        r"doesn'?t hold|did not hold|not working"
+        r")\b",
+        t,
+    )
+    arrived_bad = _has(r"arrived\s+(\w+\s+){0,2}(cracked|damaged|broken|dented|bent|torn|ripped|split)|"
+                       r"(damaged|broken|cracked|bent|torn|ripped|split)\s+(on|in|during)\s+(arrival|transit|shipping)", t)
     wrong_item = _has(r"wrong item|sent (me )?the wrong|not what i ordered|wrong (colou?r|size) was sent", t)
     flags = {
         "injury": _has(r"\b(burn\w*|injur\w*|hospital|stitches|bleed\w*|caught fire|flare[ds]?\b|flames?|"
