@@ -23,6 +23,23 @@ from typing import Optional
 
 D = Decimal
 
+DEFAULT_TOOLS = {
+    "get_ticket": "helpdesk_get_ticket",
+    "reply": "helpdesk_reply",
+    "note": "helpdesk_note",
+    "set_status": "helpdesk_set_status",
+    "customer_returns": "helpdesk_customer_returns",
+    "get_order": "payments_get_order",
+    "find_orders": "payments_find_orders",
+    "refund": "payments_refund",
+    "credit": "payments_credit",
+    "exchange": "payments_exchange",
+    "replacement": "payments_replacement",
+    "label": "payments_label",
+    "request_approval": "teamchat_request_approval",
+    "get_approval": "teamchat_get_approval",
+}
+
 
 def money(x) -> Decimal:
     """Round to cents the way shops do (half up). Always go through str() so
@@ -45,6 +62,14 @@ class Policy:
     holiday_start: tuple = (11, 15)
     holiday_end: tuple = (12, 31)
     late_credit_bonus: Decimal = D("0")  # 0.10 = +10% on late-return store credit
+    tools: dict = field(default_factory=lambda: dict(DEFAULT_TOOLS))
+    approval_channel: str = "refund-approvals"
+    signature: str = "Halden Trail Support"
+    out_of_stock_action: str = "refund"
+
+    def tool(self, role: str) -> str:
+        """Resolve a semantic role (e.g. 'refund') to the mold's tool name."""
+        return (self.tools or {}).get(role) or DEFAULT_TOOLS.get(role, role)
 
     def window_for(self, delivered: date) -> int:
         """R1 window for an order delivered on `delivered` (holiday rule aware)."""
@@ -61,18 +86,43 @@ class Policy:
             "missing_parts_rate": str(self.missing_parts_rate), "repeat_limit": self.repeat_limit,
             "holiday_window": self.holiday_window, "holiday_start": list(self.holiday_start),
             "holiday_end": list(self.holiday_end), "late_credit_bonus": str(self.late_credit_bonus),
+            "tools": dict(self.tools or DEFAULT_TOOLS),
+            "approval_channel": self.approval_channel,
+            "signature": self.signature,
+            "out_of_stock_action": self.out_of_stock_action,
         }
 
     @staticmethod
     def from_dict(d: dict) -> "Policy":
+        # Support either mold["policy"] or a full mold.json dict.
+        top_tools = d.get("tools") if isinstance(d.get("tools"), dict) else None
+        if "policy" in d and isinstance(d["policy"], dict):
+            p = dict(d["policy"])
+            if top_tools and "tools" not in p:
+                p["tools"] = top_tools
+            for k in ("approval_channel", "signature", "out_of_stock_action"):
+                if k in d and k not in p:
+                    p[k] = d[k]
+            d = p
+        raw_tools = d.get("tools") if isinstance(d.get("tools"), dict) else {}
+        tools = {**DEFAULT_TOOLS, **{str(k): str(v) for k, v in raw_tools.items() if v}}
         return Policy(
-            version=d["version"], return_window=int(d["return_window"]),
-            late_window=int(d["late_window"]), defect_days=int(d["defect_days"]),
-            approval_limit=D(d["approval_limit"]), label_fee=D(d["label_fee"]),
-            missing_parts_rate=D(d["missing_parts_rate"]), repeat_limit=int(d["repeat_limit"]),
-            holiday_window=d.get("holiday_window"),
-            holiday_start=tuple(d["holiday_start"]), holiday_end=tuple(d["holiday_end"]),
-            late_credit_bonus=D(d["late_credit_bonus"]),
+            version=str(d.get("version", "1.0.0")),
+            return_window=int(d.get("return_window", 30)),
+            late_window=int(d.get("late_window", 60)),
+            defect_days=int(d.get("defect_days", 365)),
+            approval_limit=D(str(d.get("approval_limit", "250"))),
+            label_fee=D(str(d.get("label_fee", "8"))),
+            missing_parts_rate=D(str(d.get("missing_parts_rate", "0.15"))),
+            repeat_limit=int(d.get("repeat_limit", 3)),
+            holiday_window=(int(d["holiday_window"]) if d.get("holiday_window") is not None else None),
+            holiday_start=tuple(d.get("holiday_start") or (11, 15)),
+            holiday_end=tuple(d.get("holiday_end") or (12, 31)),
+            late_credit_bonus=D(str(d.get("late_credit_bonus", "0"))),
+            tools=tools,
+            approval_channel=str(d.get("approval_channel") or "refund-approvals"),
+            signature=str(d.get("signature") or "Halden Trail Support"),
+            out_of_stock_action=str(d.get("out_of_stock_action") or "refund"),
         )
 
 
@@ -110,6 +160,7 @@ class Case:
     wants: Optional[str] = None # 'refund' | 'credit' | 'exchange' | None
     # progress of the defect path: None -> try replacement first
     replacement_status: Optional[str] = None  # None | 'out_of_stock' | 'declined'
+    unknown_situation: bool = False
 
 
 @dataclass
@@ -170,17 +221,22 @@ def decide(case: Case, pol: Policy) -> Decision:
     if not case.identified:
         return Decision("ask_customer", ["R9"], days=days, window=window)
 
+    # Safe default: any unrecognized situation goes to a person.
+    if case.unknown_situation or case.wants not in (None, "refund", "credit", "exchange"):
+        return Decision("hand_to_person", ["R11"], detail="unrecognized situation", days=days, window=window)
+
     # R11: some things must go to a human, no refund decision at all.
     if case.injury or case.legal or case.open_dispute or case.recent_returns > pol.repeat_limit:
         why = ("injury or safety incident" if case.injury else "legal threat" if case.legal
                else "open payment dispute" if case.open_dispute else "repeat returns")
         return Decision("hand_to_person", ["R11"], detail=why, days=days, window=window)
 
-    # R3: defects are covered for a year, even if worn. Replacement first, refund if that fails.
+    # R3: defects are covered for a year, even if worn. Replacement first, fallback per mold.
     if case.defective and days <= pol.defect_days:
         if case.replacement_status is None:
             return Decision("replace", ["R3", "R5"], days=days, window=window, our_error=True)
-        return _money("refund", ["R3"], case, pol, True, False, days, window)
+        fallback_action = "credit" if pol.out_of_stock_action == "credit" else "refund"
+        return _money(fallback_action, ["R3"], case, pol, True, False, days, window)
 
     # R4: final sale cannot be returned (defects were handled above).
     if line_is_final_sale(case):

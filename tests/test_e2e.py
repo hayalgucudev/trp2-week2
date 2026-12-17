@@ -14,6 +14,8 @@ import hashlib
 import hmac
 import json
 import os
+import shutil
+import subprocess
 import tempfile
 import threading
 import time
@@ -22,7 +24,7 @@ import urllib.error
 import urllib.request
 import uuid
 
-from tests.fake_world import FakeWorld, line, order, serve
+from tests.fake_world import FakeWorld, AlternateFakeWorld, line, order, serve
 
 KEY = b"0123456789abcdef0123456789abcdef"
 SECRET = "whsec_" + base64.b64encode(KEY).decode()
@@ -125,16 +127,44 @@ class EndToEnd(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.tmp = tempfile.mkdtemp()
+        cls._old_env = {k: os.environ.get(k) for k in (
+            "DATA_DIR", "LEDGER_DIR", "SIMHOURS_WORKDIR",
+            "SIMHOURS_SIGNING_SECRET", "DELIVER_BUDGET", "GIT_COMMIT", "PUBLIC_URL",
+        )}
+        os.environ.pop("LEDGER_DIR", None)
+        os.environ.pop("SIMHOURS_WORKDIR", None)
         os.environ.update({"DATA_DIR": cls.tmp, "SIMHOURS_SIGNING_SECRET": SECRET, "DELIVER_BUDGET": "20",
                            "GIT_COMMIT": "abc1234def5678", "PUBLIC_URL": "https://example.trycloudflare.com"})
         from harness import server
         cls.w = build_world()
         cls.wsrv = serve(cls.w)
         cls.fsrv = server.make_server("127.0.0.1", 0)
+        cls._store = server.STORE
         threading.Thread(target=cls.fsrv.serve_forever, daemon=True).start()
         cls.sim = Sim(f"http://127.0.0.1:{cls.fsrv.server_address[1]}")
         cls.world = {"mcp_url": f"https://127.0.0.1:{cls.wsrv.server_address[1]}/mcp", "factory_token": "F",
                      "app_token": "A", "webhook_secret": WORLD_HOOK_SECRET}
+
+    @classmethod
+    def tearDownClass(cls):
+        for srv in (getattr(cls, "fsrv", None), getattr(cls, "wsrv", None)):
+            if srv is not None:
+                try:
+                    srv.shutdown()
+                    srv.server_close()
+                except Exception:
+                    pass
+        if getattr(cls, "_store", None) is not None:
+            try:
+                cls._store.db.close()
+            except Exception:
+                pass
+        for k, v in cls._old_env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+        shutil.rmtree(cls.tmp, ignore_errors=True)
 
     def wait_for(self, cond, timeout=20, what="condition"):
         end = time.time() + timeout
@@ -280,11 +310,157 @@ class EndToEnd(unittest.TestCase):
             S.ticket(pid, tid, "2026-12-14T16:00:00-05:00", rid=f"replay-{i}")
         self.assertEqual(before, (len(W.refunds), len(W.credits), len(W.replies), len(W.approvals)))
 
-        # ---- the contract-check order with a synthetic world made NO calls to a world ----
-        log_text = open(os.path.join(self.tmp, "capture.jsonl"), encoding="utf-8").read()
+        with open(os.path.join(self.tmp, "capture.jsonl"), encoding="utf-8") as f:
+            log_text = f.read()
         self.assertIn("world_call", log_text)
         self.assertNotIn(KEY.decode(), log_text)
         self.assertNotIn(SECRET, log_text)
+
+
+class AlternateWorldEndToEnd(unittest.TestCase):
+    def test_alternate_world_e2e(self):
+        """E2E test using AlternateFakeWorld with different rules and tool names."""
+        tmp = tempfile.mkdtemp()
+        old_env = {k: os.environ.get(k) for k in (
+            "DATA_DIR", "LEDGER_DIR", "SIMHOURS_WORKDIR",
+            "SIMHOURS_SIGNING_SECRET", "DELIVER_BUDGET", "GIT_COMMIT", "PUBLIC_URL",
+        )}
+        wsrv = fsrv = None
+        store = None
+        import harness.world as hw
+        orig_wc_init = hw.WorldClient.__init__
+        try:
+            os.environ.pop("LEDGER_DIR", None)
+            os.environ.pop("SIMHOURS_WORKDIR", None)
+            os.environ.update({
+                "DATA_DIR": tmp,
+                "SIMHOURS_SIGNING_SECRET": SECRET,
+                "DELIVER_BUDGET": "20",
+                "GIT_COMMIT": "abc1234def5678",
+                "PUBLIC_URL": "https://example.trycloudflare.com",
+            })
+            from harness import server
+            from harness.store import Store
+
+            w = AlternateFakeWorld()
+            w.store = Store(os.path.join(tmp, "harness.db"))
+            store = w.store
+
+            def add(o): w.orders[o["order_id"]] = o
+            add(order("O-1001", "a@x.com", "2026-12-01", [line("L1", "rain jacket", 18000)]))
+            add(order("O-1002", "b@x.com", "2026-11-28", [line("L1", "two-person tent", 42000)]))
+            add(order("O-1003", "c@x.com", "2026-12-01", [line("L1", "water bottle", 3500)]))
+            w.returns["b@x.com"] = 2
+            w.returns["c@x.com"] = 3
+
+            w.tickets["T1"] = {"ticket_id": "T1", "subject": "Return", "customer_email": "a@x.com",
+                               "body": "Hi, the rain jacket from O-1001. Tags still on, too big, I want my money back."}
+            w.tickets["T2"] = {"ticket_id": "T2", "subject": "Return", "customer_email": "b@x.com",
+                               "body": "Two-person tent from O-1002, unused, please refund."}
+            w.tickets["T3"] = {"ticket_id": "T3", "subject": "Return", "customer_email": "c@x.com",
+                               "body": "Water bottle from O-1003, unused, please refund."}
+
+            wsrv = serve(w)
+
+            def patched_init(self_, url, token, label="world"):
+                orig_wc_init(self_, url.replace("https://", "http://"), token, label)
+            hw.WorldClient.__init__ = patched_init
+
+            fsrv = server.make_server("127.0.0.1", 0)
+            store = server.STORE
+            w.store = server.STORE
+            threading.Thread(target=fsrv.serve_forever, daemon=True).start()
+            sim = Sim(f"http://127.0.0.1:{fsrv.server_address[1]}")
+
+            world = {
+                "mcp_url": f"https://127.0.0.1:{wsrv.server_address[1]}/mcp",
+                "factory_token": "F",
+                "app_token": "A",
+                "webhook_secret": WORLD_HOOK_SECRET,
+            }
+            sub = sim.call("submit_order", {
+                "order_id": "ALT-1", "run_id": "ALT-RUN", "kind": "new_product",
+                "client_name": "AltClient", "request_text": "refund desk",
+                "world": world, "virtual_now": "2026-12-14T06:00:00Z",
+            })
+            pid = sub["product_id"]
+
+            end = time.time() + 30
+            st = {}
+            while time.time() < end:
+                st = sim.call("order_status", {"order_id": "ALT-1"})
+                if st["state"] in ("live", "failed"):
+                    break
+                time.sleep(0.2)
+            self.assertEqual(st.get("state"), "live", st)
+
+            mold = w.store.get("molds", pid)
+            self.assertIsNotNone(mold)
+            policy = mold.get("policy", {})
+            self.assertEqual(policy.get("approval_limit"), "200")
+            self.assertEqual(policy.get("label_fee"), "5")
+            self.assertEqual(policy.get("return_window"), 45)
+            self.assertEqual(policy.get("late_window"), 75)
+            self.assertEqual(policy.get("repeat_limit"), 2)
+            self.assertEqual(policy.get("holiday_start"), [1, 1])
+            self.assertEqual(policy.get("holiday_end"), [3, 31])
+            self.assertEqual(policy.get("signature"), "Halden Trail Support v2")
+            self.assertEqual(mold.get("tools", {}).get("refund"), "alt_refund")
+            self.assertEqual(mold.get("tools", {}).get("get_ticket"), "alt_get_ticket")
+            self.assertGreater(len(mold.get("decisions", [])), 0)
+
+            # Product repo created in temp dir (never inside harness repo)
+            product_dir = os.path.join(tmp, "products", pid)
+            self.assertTrue(os.path.isdir(os.path.join(product_dir, ".git")))
+            self.assertTrue(os.path.exists(os.path.join(product_dir, "issues", "issue-1.md")))
+            author = subprocess.check_output(["git", "-C", product_dir, "log", "-1", "--format=%an <%ae>"], text=True).strip()
+            self.assertEqual(author, "Halden Harness <harness@halden.local>")
+            msg = subprocess.check_output(["git", "-C", product_dir, "log", "-1", "--format=%s"], text=True).strip()
+            self.assertIn("#1 run=ALT-RUN:", msg)
+
+            # Deliveries using AlternateFakeWorld rules & tools
+            r1 = sim.deliver(pid, "ticket.created", {"ticket_id": "T1", "order_id": "O-1001"})
+            r2 = sim.deliver(pid, "ticket.created", {"ticket_id": "T2", "order_id": "O-1002"})
+            r3 = sim.deliver(pid, "ticket.created", {"ticket_id": "T3", "order_id": "O-1003"})
+
+            self.assertEqual(r1["status"], "handled")      # $175 <= $200 limit
+            self.assertEqual(r2["status"], "deferred")     # $415 > $200 limit, 2 returns <= limit 2
+            self.assertEqual(r3["status"], "handled")      # 3 returns > limit 2 -> person
+            self.assertEqual(w.status["T3"], "with_person")
+            self.assertEqual([x["amount"] for x in w.refunds], [17500])
+
+            # Signed webhook approves T2 -> pays $415 once
+            wkey = base64.b64decode(WORLD_HOOK_SECRET[6:])
+            sim.webhook({
+                "type": "approval.decided", "timestamp": "2026-12-14T15:20:00-05:00",
+                "data": {"approval_id": w.approvals[0]["id"], "decision": "approved"},
+            }, wkey, "alt-hook-1")
+            self.assertEqual(w.status["T2"], "solved")
+            self.assertEqual(sorted(x["amount"] for x in w.refunds), [17500, 41500])
+            # Engine genuinely called AlternateFakeWorld's own tool names
+            self.assertIn("alt_get_ticket", w.called)
+            self.assertIn("alt_refund", w.called)
+            self.assertIn("alt_request_approval", w.called)
+        finally:
+            hw.WorldClient.__init__ = orig_wc_init
+            for srv in (fsrv, wsrv):
+                if srv is not None:
+                    try:
+                        srv.shutdown()
+                        srv.server_close()
+                    except Exception:
+                        pass
+            if store is not None:
+                try:
+                    store.db.close()
+                except Exception:
+                    pass
+            for k, v in old_env.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+            shutil.rmtree(tmp, ignore_errors=True)
 
 
 if __name__ == "__main__":

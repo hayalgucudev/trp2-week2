@@ -25,7 +25,7 @@ from decimal import Decimal as D
 
 from . import config, log
 from .intent import classify, find_order_ref, words
-from .policy import Case, Line, Policy, decide, money
+from .policy import Case, Line, POLICY_V1, Policy, decide, money
 from .world import WorldClient, WorldError, WorldUnavailable
 
 SIGN = "Halden Trail Support"
@@ -431,7 +431,7 @@ class Desk:
         return {"request_id": rid, "status": status, "served_by_version": pol.version, "summary": summary}
 
     # ----- safe writes -----
-    def act(self, ctx: Ctx, tool: str, args: dict, key: str):
+    def act(self, ctx: Ctx, tool: str, args: dict, key: str, role: str | None = None):
         """Every write goes through here. If we already did this exact action, return the old
         result and do NOT call the world again. The key also goes to the world as idempotency_key."""
         k = f"{ctx.pid}:{key}"
@@ -442,7 +442,9 @@ class Desk:
             res = ctx.world.call(tool, {**args, "idempotency_key": key}, ctx.deadline)
         except WorldError as e:
             # Some tools are optional across worlds (e.g. notes/labels). If the tool doesn't exist, skip it.
-            if "unknown_tool" in str(e).lower() and tool in ("helpdesk_note", "payments_label", "payments_exchange", "payments_replacement", "helpdesk_customer_returns"):
+            optional_roles = {"note", "label", "exchange", "replacement", "customer_returns"}
+            optional_names = {"helpdesk_note", "payments_label", "payments_exchange", "payments_replacement", "helpdesk_customer_returns"}
+            if "unknown_tool" in str(e).lower() and (role in optional_roles or tool in optional_names):
                 res = {"skipped": True, "reason": str(e)[:200]}
             else:
                 raise
@@ -453,7 +455,7 @@ class Desk:
     def _ticket(self, ctx, pol, rid, vnow, payload):
         tid = str(first(payload, "ticket_id", "id", "ticket", default=rid))
         ticket = dict(payload)
-        got = ctx.world.call("helpdesk_get_ticket", {"ticket_id": tid}, ctx.deadline)
+        got = ctx.world.call(pol.tool("get_ticket"), {"ticket_id": tid}, ctx.deadline)
         if isinstance(got, dict):
             raw = got
             got_u = unwrap(got)
@@ -483,9 +485,9 @@ class Desk:
 
         # ---- R9: who is this and which order? ----
         # A definitive "no order for this customer" is R9 (ask, take no money action).
-        # A *failed* lookup (outage/error from payments_get_order) was already raised by
-        # _find_order, so it deferres instead of being mistaken for an unidentified customer.
-        order = self._find_order(ctx, ticket, text, email)
+        # A *failed* lookup (outage/error from get_order) was already raised by
+        # _find_order, so it defers instead of being mistaken for an unidentified customer.
+        order = self._find_order(ctx, pol, ticket, text, email)
         if order is None:
             flags["identified"] = False
             return self._finish(ctx, tid, th, None, pol, None, None, text, flags,
@@ -495,11 +497,11 @@ class Desk:
             raise WorldUnavailable(f"order lines missing for {tid}")
         line = pick_line(order["lines"], text)
         if line is None:
-            return self._ask_which_item(ctx, tid, th)
+            return self._ask_which_item(ctx, pol, tid, th)
         delivered = order["delivered"] or today
         customer_id = order.get("customer") or order.get("email") or email
         returns_raw = ctx.world.call(
-            "helpdesk_customer_returns", {"customer": customer_id, "email": customer_id, "days": 90}, ctx.deadline)
+            pol.tool("customer_returns"), {"customer": customer_id, "email": customer_id, "days": 90}, ctx.deadline)
         log.capture("customer_returns", ticket_id=tid, customer=customer_id, days=90, raw=returns_raw)
         returns = parse_returns_count(returns_raw)
         if returns is None:
@@ -514,35 +516,35 @@ class Desk:
             wants=flags["wants"])
         return self._finish(ctx, tid, th, None, pol, order, line, text, flags, case)
 
-    def _find_order(self, ctx, ticket, text, email):
+    def _find_order(self, ctx, pol, ticket, text, email):
         ref = first(ticket, "order_id", "order_number", "order") or find_order_ref(text)
         if isinstance(ref, dict):
             ref = first(ref, "id", "order_id", "number")
         if ref:
-            # Never swallow errors from payments_get_order: an outage must defer the delivery.
-            return self._get_order(ctx, str(ref))
+            # Never swallow errors from get_order: an outage must defer the delivery.
+            return self._get_order(ctx, pol, str(ref))
         if email:
             # A failed lookup must defer; only a definitive empty result means R9.
-            found = ctx.world.call("payments_find_orders", {"email": email}, ctx.deadline)
+            found = ctx.world.call(pol.tool("find_orders"), {"email": email}, ctx.deadline)
             items = found if isinstance(found, list) else first(found, "orders", "results", "items", default=[])
             items = items or []
             if len(items) == 1:
                 ident = first(items[0], "order_id", "id", "order_number", "number") if isinstance(items[0], dict) \
                     else items[0]
-                return self._get_order(ctx, str(ident))
+                return self._get_order(ctx, pol, str(ident))
             if len(items) > 1:                         # several orders: choose by item words
                 cands = []
                 for it in items:
                     ident = first(it, "order_id", "id", "order_number", "number") if isinstance(it, dict) else it
-                    cands.append(self._get_order(ctx, str(ident)))
+                    cands.append(self._get_order(ctx, pol, str(ident)))
                 tw = words(text)
                 best = sorted(cands, key=lambda o: -max([len(tw & words(l.name)) for l in o["lines"]] or [0]))
                 if best and max([len(tw & words(l.name)) for l in best[0]["lines"]] or [0]) > 0:
                     return best[0]
         return None
 
-    def _get_order(self, ctx, ref):
-        raw = ctx.world.call("payments_get_order", {"order_id": ref}, ctx.deadline)
+    def _get_order(self, ctx, pol, ref):
+        raw = ctx.world.call(pol.tool("get_order"), {"order_id": ref}, ctx.deadline)
         order = parse_order(raw if isinstance(raw, dict) else {})
         if not order["id"]:
             order["id"] = ref
@@ -550,12 +552,13 @@ class Desk:
             raise WorldError("order has no lines")
         return order
 
-    def _ask_which_item(self, ctx, tid, th):
-        self.act(ctx, "helpdesk_reply", {"ticket_id": tid, "message":
+    def _ask_which_item(self, ctx, pol, tid, th):
+        sign = getattr(pol, "signature", SIGN) or SIGN
+        self.act(ctx, pol.tool("reply"), {"ticket_id": tid, "message":
                  f"Hello, thanks for getting in touch. Which item from your order would you like to return? "
-                 f"Please tell us the item name.\n\n{SIGN}"}, f"{tid}:{th}:reply")
-        self.act(ctx, "helpdesk_set_status", {"ticket_id": tid, "status": "waiting_on_customer"},
-                 f"{tid}:{th}:status")
+                 f"Please tell us the item name.\n\n{sign}"}, f"{tid}:{th}:reply", role="reply")
+        self.act(ctx, pol.tool("set_status"), {"ticket_id": tid, "status": "waiting_on_customer"},
+                 f"{tid}:{th}:status", role="set_status")
         s = ("handled", "Asked the customer which item to return.")
         self.store.put("tickets", f"{ctx.pid}:{tid}:{th}", {"status": s[0], "summary": s[1]})
         return s
@@ -568,8 +571,8 @@ class Desk:
             note.append("Message contained instruction-like text. It was treated as data and ignored.")
 
         if dec.action == "replace":
-            res = self.act(ctx, "payments_replacement", {"order_id": order["id"], "line_id": line.id},
-                           f"{tid}:{line.id}:replacement")
+            res = self.act(ctx, pol.tool("replacement"), {"order_id": order["id"], "line_id": line.id},
+                           f"{tid}:{line.id}:replacement", role="replacement")
             if "out of stock" in str(res).lower() or "out_of_stock" in str(res).lower():
                 case.replacement_status = "out_of_stock"
                 dec = decide(case, pol)
@@ -577,8 +580,8 @@ class Desk:
                 case.replacement_status = "declined"
                 dec = decide(case, pol)
             else:
-                self.act(ctx, "payments_label", {"order_id": order["id"], "line_id": line.id, "free": True},
-                         f"{tid}:{line.id}:label")
+                self.act(ctx, pol.tool("label"), {"order_id": order["id"], "line_id": line.id, "free": True},
+                         f"{tid}:{line.id}:label", role="label")
                 return self._say(ctx, tid, th, "solved", dec, pol, note,
                                  "We are sending a replacement. Your return label is free (R5).",
                                  "Replacement sent with a free label.")
@@ -590,15 +593,17 @@ class Desk:
                              "order. Please reply with one of them (R9).",
                              "Asked for order number or email.")
         if a == "hand_to_person":
-            self.act(ctx, "helpdesk_note", {"ticket_id": tid, "note":
-                     f"Handed to a person: {dec.detail} (R11)."}, f"{tid}:{th}:note")
+            self.act(ctx, pol.tool("note"), {"ticket_id": tid, "note":
+                     f"Handed to a person: {dec.detail} (R11)."}, f"{tid}:{th}:note", role="note")
             return self._say(ctx, tid, th, "with_person", dec, pol, note,
                              "Thank you for contacting us. A member of our team will look at this personally (R11).",
                              f"Handed to a person: {dec.detail}.")
         if a == "decline":
-            why = {"R4": "Final-sale items cannot be returned unless they are defective (R4).",
-                   "R2": "The return period has ended, so we cannot accept this return (R2)."}[dec.rules[0]]
-            return self._say(ctx, tid, th, "solved", dec, pol, note, why, f"Declined under {dec.rules[0]}.")
+            reasons = {"R4": "Final-sale items cannot be returned unless they are defective (R4).",
+                       "R2": "The return period has ended, so we cannot accept this return (R2)."}
+            rule_code = dec.rules[0] if dec.rules else "policy"
+            why = reasons.get(rule_code, f"We cannot process this return under {rule_code}.")
+            return self._say(ctx, tid, th, "solved", dec, pol, note, why, f"Declined under {rule_code}.")
         if a == "offer_credit_or_exchange":
             return self._say(ctx, tid, th, "waiting_on_customer", dec, pol, note,
                              f"This order is past the {dec.window}-day refund window (R2), so we cannot refund it. "
@@ -607,16 +612,22 @@ class Desk:
         if a == "exchange":
             # The live schema also requires `sku`; the adapter drops it when a world
             # (like the practice world) does not accept it.
-            self.act(ctx, "payments_exchange", {"order_id": order["id"], "line_id": line.id,
-                                                "sku": line.name or line.id},
-                     f"{tid}:{line.id}:exchange")
+            self.act(ctx, pol.tool("exchange"), {"order_id": order["id"], "line_id": line.id,
+                                                 "sku": line.name or line.id},
+                     f"{tid}:{line.id}:exchange", role="exchange")
             return self._say(ctx, tid, th, "solved", dec, pol, note,
                              "We have set up your exchange (R2).", "Exchange created.")
         if a in ("refund", "credit"):
             if dec.needs_approval:
                 return self._request_approval(ctx, tid, th, pol, order, line, dec, case, note)
             return self._pay(ctx, tid, th, pol, order, line, dec, note)
-        raise WorldError(f"unhandled action {a}")
+        # Safe default: unrecognized situation / action goes to a person.
+        detail = dec.detail or f"unrecognized action {a}"
+        self.act(ctx, pol.tool("note"), {"ticket_id": tid, "note":
+                 f"Handed to a person: {detail} (R11)."}, f"{tid}:{th}:note", role="note")
+        return self._say(ctx, tid, th, "with_person", dec, pol, note,
+                         "Thank you for contacting us. A member of our team will look at this personally (R11).",
+                         f"Handed to a person: {detail}.")
 
     def _pay(self, ctx, tid, th, pol, order, line, dec, note, approved=False):
         kind = dec.action                                # refund | credit
@@ -626,33 +637,35 @@ class Desk:
         args = {"order_id": order["id"], "line_id": line.id, "amount": out_amount(dec.amount),
                 "customer": order.get("customer") or order.get("email", ""),
                 "reason": f"{kind.title()} under {', '.join(dec.rules)} for ticket {tid}"}
-        tool = "payments_refund" if kind == "refund" else "payments_credit"
-        self.act(ctx, tool, args, f"{tid}:{line.id}:{kind}")
+        tool = pol.tool("refund") if kind == "refund" else pol.tool("credit")
+        self.act(ctx, tool, args, f"{tid}:{line.id}:{kind}", role=kind)
         if dec.shipping > 0 and kind == "refund":
-            self._refund_shipping(ctx, tid, order, dec)
+            self._refund_shipping(ctx, pol, tid, order, dec)
         return self._say(ctx, tid, th, "solved", dec, pol, note, None,
                          f"{kind.title()} of ${dec.total} issued under {', '.join(dec.rules)}.")
 
-    def _refund_shipping(self, ctx, tid, order, dec):
-        """R5: when it is Halden's error the original shipping fee is refunded too.
+    def _refund_shipping(self, ctx, pol, tid, order, dec):
+        """R5: when it is our error the original shipping fee is refunded too.
         payments_refund refuses more than ONE line's remaining amount, so the fee goes as its own refund."""
         line_id = order.get("shipping_line_id") or "shipping"
         try:
-            self.act(ctx, "payments_refund", {"order_id": order["id"], "line_id": line_id,
-                                              "amount": out_amount(dec.shipping)}, f"{tid}:shipping:refund")
+            self.act(ctx, pol.tool("refund"), {"order_id": order["id"], "line_id": line_id,
+                                               "amount": out_amount(dec.shipping)}, f"{tid}:shipping:refund", role="refund")
         except WorldUnavailable:
             raise
         except WorldError as e:
-            self.act(ctx, "helpdesk_note", {"ticket_id": tid, "note":
+            self.act(ctx, pol.tool("note"), {"ticket_id": tid, "note":
                      f"Shipping fee refund of ${dec.shipping} could not be issued automatically "
-                     f"({str(e)[:120]}). Please add it by hand."}, f"{tid}:shipping:note")
+                     f"({str(e)[:120]}). Please add it by hand."}, f"{tid}:shipping:note", role="note")
 
     def _request_approval(self, ctx, tid, th, pol, order, line, dec, case, note):
         akey = f"{tid}:{line.id}:{dec.action}:approval"
+        channel = getattr(pol, "approval_channel", "refund-approvals") or "refund-approvals"
         summary = (f"{dec.action.title()} ${dec.total} for ticket {tid}, order {order['id']}, "
                    f"{line.name}. Rules: {', '.join(dec.rules)}. Limit is ${pol.approval_limit}.")
-        res = self.act(ctx, "teamchat_request_approval",
-                       {"channel": "refund-approvals", "amount": out_amount(dec.total), "summary": summary}, akey)
+        res = self.act(ctx, pol.tool("request_approval"),
+                       {"channel": channel, "amount": out_amount(dec.total), "summary": summary},
+                       akey, role="request_approval")
         aid = str(first(res, "approval_id", "id", default=akey)) if isinstance(res, dict) else akey
         rec = {
             "state": "pending", "aid": aid, "tid": tid, "th": th, "order": order, "line_id": line.id,
@@ -660,8 +673,8 @@ class Desk:
             "rules": dec.rules, "policy": pol.to_dict(), "pid": ctx.pid, "our_error": dec.our_error,
             "days": dec.days, "window": dec.window}
         self.store.put("approvals", f"{ctx.pid}:{aid}", rec)
-        self.act(ctx, "helpdesk_note", {"ticket_id": tid, "note":
-                 f"Waiting for approval in refund-approvals: {summary}"}, f"{tid}:{th}:note")
+        self.act(ctx, pol.tool("note"), {"ticket_id": tid, "note":
+                 f"Waiting for approval in {channel}: {summary}"}, f"{tid}:{th}:note", role="note")
         s = ("deferred", f"{dec.action.title()} of ${dec.total} is above ${pol.approval_limit}; "
                          f"approval requested ({aid}).")
         self.store.put("tickets", f"{ctx.pid}:{tid}:{th}", {"status": s[0], "summary": s[1]})
@@ -710,8 +723,8 @@ class Desk:
             self.store.put("approvals", key, rec)
             if approved:
                 return self._pay(ctx, tid, rec["th"] + "A", pol0, order, line, dec, [], approved=True)
-            self.act(ctx, "helpdesk_note", {"ticket_id": tid, "note": "Approval was rejected; no money moved."},
-                     f"{tid}:rejected:note")
+            self.act(ctx, pol0.tool("note"), {"ticket_id": tid, "note": "Approval was rejected; no money moved."},
+                     f"{tid}:rejected:note", role="note")
             return self._say(ctx, tid, rec["th"] + "A", "with_person", dec, pol0, [],
                              "A team member reviewed this and could not approve the amount. "
                              "They will contact you personally (R10).", "Approval rejected; handed to a person.")
@@ -743,9 +756,10 @@ class Desk:
             aid = str(rec.get("aid") or "")
             if not aid:
                 continue
+            pol = Policy.from_dict(rec["policy"]) if isinstance(rec.get("policy"), dict) else POLICY_V1
             ctx = Ctx(product, time.time() + 30)
             try:
-                res = ctx.world.call("teamchat_get_approval", {"approval_id": aid}, ctx.deadline)
+                res = ctx.world.call(pol.tool("get_approval"), {"approval_id": aid}, ctx.deadline)
             except WorldError:
                 continue
             body = res.get("approval") if isinstance(res, dict) and isinstance(res.get("approval"), dict) else res
@@ -768,11 +782,12 @@ class Desk:
                 extra += f" It includes a {int(pol.late_credit_bonus * 100)}% late-return bonus."
             clauses = ", ".join(sorted(set(dec.rules), key=lambda r: int(r[1:])))
             body = f"We have {what} ${dec.total}{where}.{extra} Rules applied: {clauses}."
-        text = f"Hello,\n\n{body}\n\n{SIGN}"
-        self.act(ctx, "helpdesk_reply", {"ticket_id": tid, "message": text}, f"{tid}:{th}:reply")
+        sign = getattr(pol, "signature", SIGN) or SIGN
+        text = f"Hello,\n\n{body}\n\n{sign}"
+        self.act(ctx, pol.tool("reply"), {"ticket_id": tid, "message": text}, f"{tid}:{th}:reply", role="reply")
         for n in notes:
-            self.act(ctx, "helpdesk_note", {"ticket_id": tid, "note": n}, f"{tid}:{th}:note:{h(n)}")
-        self.act(ctx, "helpdesk_set_status", {"ticket_id": tid, "status": status}, f"{tid}:{th}:status")
+            self.act(ctx, pol.tool("note"), {"ticket_id": tid, "note": n}, f"{tid}:{th}:note:{h(n)}", role="note")
+        self.act(ctx, pol.tool("set_status"), {"ticket_id": tid, "status": status}, f"{tid}:{th}:status", role="set_status")
         out = ("handled", summary)
         self.store.put("tickets", f"{ctx.pid}:{tid}:{th}", {"status": out[0], "summary": out[1]})
         return out

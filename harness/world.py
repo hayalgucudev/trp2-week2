@@ -40,7 +40,7 @@ ALIASES = {
     "email": ["email", "customer_email", "customerEmail", "customer", "customer_id", "address"],
     "days": ["days", "window_days", "last_days", "since_days", "n"],
     "line_id": ["line_id", "line", "item_id", "sku", "lineId", "item"],
-    "amount": ["amount", "value", "total", "sum"],
+    "amount": ["amount", "refund_amount", "credit_amount", "value", "total", "sum"],
     "shipping_amount": ["shipping_amount", "shipping", "shipping_refund"],
     "idempotency_key": ["idempotency_key", "idempotencyKey", "key", "request_key"],
     "message": ["message", "body", "text", "content", "reply"],

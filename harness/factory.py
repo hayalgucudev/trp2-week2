@@ -27,6 +27,7 @@ import hashlib
 import json
 import os
 import re
+import subprocess
 import threading
 import time
 from decimal import Decimal as D
@@ -34,7 +35,7 @@ from decimal import Decimal as D
 from . import config, log
 from . import stage
 from .examples import examples_v1, examples_v2, run_gate
-from .policy import POLICY_V1, Policy, evolve
+from .policy import DEFAULT_TOOLS, POLICY_V1, Policy, evolve
 from .world import WorldClient, WorldError
 
 # (role key, question). Each is under 500 characters and names its topic, because the guide says vague
@@ -85,6 +86,65 @@ def bump_minor(v: str) -> str:
 def _sha() -> str:
     sha = config.commit_sha().lower()
     return sha if re.fullmatch(r"[0-9a-f]{7,64}", sha) else "0" * 40
+
+
+def _repo_root() -> str:
+    # repo root = parent of harness package
+    return os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+
+
+_HARNESS_GIT_NAME = "Halden Harness"
+_HARNESS_GIT_EMAIL = "harness@halden.local"
+
+_MONTH_MAP = {
+    "jan": 1, "feb": 2, "mar": 3, "apr": 4, "may": 5, "jun": 6,
+    "jul": 7, "aug": 8, "sep": 9, "oct": 10, "nov": 11, "dec": 12,
+}
+
+_TOOL_CANDIDATES = {
+    "get_ticket": ["helpdesk_get_ticket", "get_ticket", "fetch_ticket", "ticket_get", "read_ticket"],
+    "reply": ["helpdesk_reply", "post_reply", "ticket_reply", "send_reply", "reply"],
+    "note": ["helpdesk_note", "add_note", "ticket_note", "internal_note", "note"],
+    "set_status": ["helpdesk_set_status", "set_status", "update_status", "ticket_status"],
+    "customer_returns": ["helpdesk_customer_returns", "customer_returns", "return_history", "returns_count"],
+    "get_order": ["payments_get_order", "get_order", "fetch_order", "payments_get", "orders_get"],
+    "find_orders": ["payments_find_orders", "find_orders", "search_orders", "orders_search", "lookup_orders"],
+    "refund": ["payments_refund", "issue_refund", "refund"],
+    "credit": ["payments_credit", "payments_issue_credit", "issue_credit", "store_credit", "credit"],
+    "exchange": ["payments_exchange", "create_exchange", "exchange"],
+    "replacement": ["payments_replacement", "send_replacement", "create_replacement", "replacement"],
+    "label": ["payments_label", "create_label", "return_label", "label"],
+    "request_approval": ["teamchat_request_approval", "request_approval", "ask_approval", "approval_request"],
+    "get_approval": ["teamchat_get_approval", "get_approval", "check_approval", "approval_status"],
+}
+
+
+def _discover_tools_map(world_tools: dict | None) -> tuple[dict[str, str], list[str]]:
+    """Map semantic tool roles to the world's actual tool names from tools/list."""
+    available = list((world_tools or {}).keys())
+    if not available:
+        return dict(DEFAULT_TOOLS), sorted(DEFAULT_TOOLS.keys())
+    mapping: dict[str, str] = {}
+    defaulted: list[str] = []
+    avail_norm = {n: n.lower().replace(".", "_").replace("-", "_") for n in available}
+    for role, default_name in DEFAULT_TOOLS.items():
+        if default_name in available:
+            mapping[role] = default_name
+            continue
+        chosen = None
+        for cand in _TOOL_CANDIDATES.get(role, [role]):
+            for raw_name, norm in avail_norm.items():
+                if norm == cand or norm.endswith("_" + cand) or norm.endswith(cand):
+                    chosen = raw_name
+                    break
+            if chosen:
+                break
+        if chosen:
+            mapping[role] = chosen
+        else:
+            mapping[role] = default_name
+            defaulted.append(role)
+    return mapping, defaulted
 
 
 def _set(store, order_key, **fields):
@@ -202,11 +262,40 @@ class Factory:
             # ---- 4. build ----
             _set(self.store, order_key, state="building", stage="writing policy 1.0.0 from the mold")
             t0 = time.time()
-            pol = Policy.from_dict(mold["policy"])
-            stage.record(product=pid, stage="build", run_id=run_id, model="none",
-                         tokens_in=0, tokens_out=0, cost_usd=None,
-                         started_at=t0, ended_at=time.time(), status="ok",
-                         input_obj=mold["policy"], output_obj=pol.to_dict(), commit="")
+            pol = Policy.from_dict(mold)
+            repo_commit = ""
+            repo_path = ""
+            if _live(world):
+                # Product repo creation is NON-FATAL and HONEST:
+                # errors record build status='failed' with exception text, keep order live, and log a known gap.
+                try:
+                    repo_path, repo_commit = self._build_product_repo(
+                        order_key=order_key, order_id=order_id, pid=pid, run_id=run_id,
+                        mold=mold, pol=pol, issue_title="Build refund desk from mold",
+                        summary="initial product build from mold",
+                    )
+                    stage.record(product=pid, stage="build", run_id=run_id, model="none",
+                                 tokens_in=0, tokens_out=0, cost_usd=None,
+                                 started_at=t0, ended_at=time.time(), status="ok",
+                                 input_obj={"mold": pid, "repo_path": repo_path},
+                                 output_obj={"repo_path": repo_path, "commit": repo_commit}, commit=repo_commit)
+                except Exception as build_err:
+                    err_txt = f"{type(build_err).__name__}: {build_err}"[:400]
+                    log.capture("build_failed", product=pid, run_id=run_id, error=err_txt)
+                    self.store.put("gaps", f"{pid}:{run_id}:build", {
+                        "product": pid, "run_id": run_id, "stage": "build", "error": err_txt,
+                    })
+                    stage.record(product=pid, stage="build", run_id=run_id, model="none",
+                                 tokens_in=0, tokens_out=0, cost_usd=None,
+                                 started_at=t0, ended_at=time.time(), status="failed",
+                                 input_obj={"mold": pid},
+                                 output_obj={"error": err_txt}, commit="", note=err_txt)
+            else:
+                stage.record(product=pid, stage="build", run_id=run_id, model="none",
+                             tokens_in=0, tokens_out=0, cost_usd=None,
+                             started_at=t0, ended_at=time.time(), status="ok",
+                             input_obj={"mold": pid},
+                             output_obj={"repo_path": None, "mold_json": "skipped (synthetic world)"}, commit="")
             # ---- 5. check ----
             _set(self.store, order_key, state="testing", stage="running the gate (E1-E10 + boundaries)")
             t0 = time.time()
@@ -226,14 +315,15 @@ class Factory:
             # ---- 6. release ----
             _set(self.store, order_key, state="deploying", stage="starting 1.0.0 and checking health")
             t0 = time.time()
-            sha = _sha()
+            sha = repo_commit or _sha()
             self.store.put("products", pid, {"product_id": pid, "run_id": run_id, "kind": "refund_desk", "live_version": pol.version,
+                                             "repo_path": repo_path,
                                              "world": {k: world.get(k) for k in
                                                        ("mcp_url", "factory_token", "app_token", "webhook_secret",
                                                         "inbound_url", "inbound_secret")},
                                              "mold": mold})
             self.store.put(f"versions:{pid}", pol.version, {"policy": pol.to_dict(), "effective_at": None,
-                                                            "status": "live", "commit_sha": sha})
+                                                            "status": "live", "commit_sha": sha, "repo_path": repo_path})
             default_names = [d.get("field") for d in (mold.get("defaults") or []) if isinstance(d, dict)]
             release = {"product_id": pid, "version": pol.version, "repo_url": config.repo_url(), "commit_sha": sha,
                        "run_id": run_id, "virtual_now": args.get("virtual_now"),
@@ -266,7 +356,13 @@ class Factory:
     def _discover(self, factory, order_id, args, pid):
         answers = []
         people = []
+        world_tools = {}
+        policy_texts = []
         if factory:
+            try:
+                world_tools = factory.tools() or {}
+            except WorldError:
+                world_tools = {}
             try:                                      # view lists the people and their suggested questions
                 v = factory.call("view", {}, time.time() + 15)
                 people = v.get("people") or v.get("personas") or v.get("persons") or []
@@ -277,12 +373,11 @@ class Factory:
             try:                                      # the client's own returns policy page (evidence for the mold)
                 pl = factory.call("policy_list", {}, time.time() + 5)
                 pages = pl.get("pages") or pl.get("policies") or (pl if isinstance(pl, list) else [])
-                texts = []
                 for pg in pages[:3]:
                     ref = pg.get("id") or pg.get("slug") or pg.get("name") if isinstance(pg, dict) else pg
                     if ref:
-                        texts.append(factory.call("policy_read", {"page": ref, "id": ref}, time.time() + 5))
-                self.store.put("policy_pages", order_id, texts)
+                        policy_texts.append(factory.call("policy_read", {"page": ref, "id": ref}, time.time() + 5))
+                self.store.put("policy_pages", order_id, policy_texts)
             except WorldError:
                 pass
         people = [p for p in people if isinstance(p, dict)] or FALLBACK_PEOPLE
@@ -354,22 +449,36 @@ class Factory:
         defaults, parsed, decisions = [], {}, []
 
         def ans_for(key, keyword):
-            return " ".join(a["answer"] for a in answers if a["persona"] == key and keyword in a["question"])
+            exact = " ".join(a["answer"] for a in answers if a["persona"] == key and keyword in a["question"])
+            if exact:
+                return exact
+            return " ".join(a["answer"] for a in answers if a["persona"] == key)
+
+        def all_ans_text():
+            bits = [a.get("answer", "") for a in answers]
+            for pt in policy_texts:
+                bits.append(pt.get("text", "") if isinstance(pt, dict) else str(pt))
+            return " ".join(bits)
 
         def ans_index_for(key, keyword, pattern):
             for i, a in enumerate(answers, 1):
                 if a["persona"] == key and keyword in a["question"] and re.search(pattern, a.get("answer",""), re.I):
                     return i, a
-            # fallback: any answer from same persona matching pattern
             for i, a in enumerate(answers, 1):
                 if a["persona"] == key and re.search(pattern, a.get("answer",""), re.I):
+                    return i, a
+            for i, a in enumerate(answers, 1):
+                if re.search(pattern, a.get("answer",""), re.I):
                     return i, a
             return None, None
 
         def grab(name, source, pattern, cast, default, *, persona, keyword, why_default):
             m = re.search(pattern, source, re.I)
+            if not m:
+                # Fallback across all answers from the persona, then all answers
+                p_all = " ".join(a["answer"] for a in answers if a["persona"] == persona)
+                m = re.search(pattern, p_all, re.I) or re.search(pattern, all_ans_text(), re.I)
             qidx, ans = ans_index_for(persona, keyword, pattern)
-            # also find the question line for this topic even if answer didn't match
             topic_qidx = None
             for i, a in enumerate(answers, 1):
                 if a["persona"] == persona and keyword.lower() in str(a.get("question","")).lower():
@@ -391,20 +500,83 @@ class Factory:
                                   "evidence": evidence,
                                   "why": why_default})
 
-        # Only values that matter for money are parsed, each from the ONE answer that is about it, with a
-        # tight pattern. If the answer does not clearly say it, we keep the brief's default and mark it.
         grab("approval_limit", ans_for("finance", "need approval"),
              r"(?:approv\w*|limit|above|over|exceed\w*)[^$]{0,60}\$\s?(\d{2,5})", D, D("250"),
              persona="finance", keyword="need approval", why_default="No clear dollar approval limit was confirmed in discovery; kept safe baseline $250.")
         grab("return_window", ans_for("support", "every return rule"),
              r"(\d{1,3})[- ]days?\b[^.]{0,40}(?:refund|return)", int, 30,
              persona="support", keyword="every return rule", why_default="No clear return window in days was confirmed in discovery; kept safe baseline 30 days.")
+        grab("late_window", ans_for("support", "every return rule"),
+             r"(?:day\s+\d+\s*(?:to|-)\s*|up to\s+|until\s+day\s+)(\d{1,3})\b[^.]{0,40}(?:credit|exchange)", int, 60,
+             persona="support", keyword="every return rule", why_default="No clear late-return window in days was confirmed in discovery; kept safe baseline 60 days.")
         grab("label_fee", ans_for("finance", "Which fees"),
              r"\$\s?(\d{1,2})\b[^.]{0,30}label|label[^.$]{0,40}\$\s?(\d{1,2})\b", D, D("8"),
              persona="finance", keyword="Which fees", why_default="No clear label fee amount was confirmed in discovery; kept safe baseline $8.")
-        pol = evolve(POLICY_V1, "1.0.0", approval_limit=parsed["approval_limit"],
-                     return_window=parsed["return_window"], label_fee=parsed["label_fee"])
+        grab("repeat_limit", ans_for("ops", "more than"),
+             r"(?:more than|over|above|>)\s*(\d{1,2})\s+returns?\b", int, 3,
+             persona="ops", keyword="always go to a person", why_default="No clear repeat-return threshold was confirmed in discovery; kept safe baseline 3 returns in 90 days.")
+        grab("signature", ans_for("support", "signature"),
+             r"(?:signed|signature(?:\s+is|\s+uses?|\s+use)?)\s+['\"]?([A-Za-z0-9][A-Za-z0-9 _.-]{2,50}?)['\"]?(?:\.|$)",
+             lambda s: s.strip(), "Halden Trail Support",
+             persona="support", keyword="signature", why_default="No reply signature was confirmed in discovery; kept baseline 'Halden Trail Support'.")
+
+        # Optional holiday window and out-of-stock / channel settings when mentioned in discovery or policy pages
+        combined_text = all_ans_text()
+        holiday_window = None
+        holiday_start = (11, 15)
+        holiday_end = (12, 31)
+        hm = re.search(
+            r"(?:holiday\s+window[^.\n]{0,40}|for\s+|from\s+)"
+            r"(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:tember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)"
+            r"\s*(\d{1,2})\s*(?:to|-)\s*"
+            r"(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:tember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)"
+            r"\s*(\d{1,2})",
+            combined_text, re.I,
+        )
+        if hm:
+            m1 = _MONTH_MAP[hm.group(1).lower()[:3]]
+            d1 = int(hm.group(2))
+            m2 = _MONTH_MAP[hm.group(3).lower()[:3]]
+            d2 = int(hm.group(4))
+            holiday_start = (m1, d1)
+            holiday_end = (m2, d2)
+            hwm = re.search(r"(\d{2,3})[- ]days?\b[^.\n]{0,50}(?:holiday|deliver)", combined_text, re.I)
+            holiday_window = int(hwm.group(1)) if hwm else parsed["return_window"]
+            decisions.append({
+                "field": "holiday_window", "value": f"{holiday_window} ({m1}/{d1}-{m2}/{d2})",
+                "source": "confirmed", "evidence": f"conversations/{pid}/{args.get('run_id','run')}.md#Q1",
+                "quote": hm.group(0)[:180],
+            })
+
+        chan_m = re.search(r"approvals?\s+go\s+to\s+([a-z0-9_-]+)", combined_text, re.I)
+        approval_channel = chan_m.group(1) if chan_m else "refund-approvals"
+        out_of_stock_action = "credit" if re.search(r"out-of-stock[^.\n]{0,50}credit", combined_text, re.I) else "refund"
+
+        tools_map, defaulted_tools = _discover_tools_map(world_tools)
+        if world_tools:
+            decisions.append({
+                "field": "tools", "value": f"{len(tools_map)} tools mapped",
+                "source": "confirmed", "evidence": f"conversations/{pid}/{args.get('run_id','run')}.md#Q1",
+                "quote": ", ".join(sorted(tools_map.values()))[:180],
+            })
+
+        pol = evolve(
+            POLICY_V1, "1.0.0",
+            approval_limit=parsed["approval_limit"],
+            return_window=parsed["return_window"],
+            late_window=parsed["late_window"],
+            label_fee=parsed["label_fee"],
+            repeat_limit=parsed["repeat_limit"],
+            holiday_window=holiday_window,
+            holiday_start=holiday_start,
+            holiday_end=holiday_end,
+            tools=tools_map,
+            approval_channel=approval_channel,
+            signature=parsed["signature"],
+            out_of_stock_action=out_of_stock_action,
+        )
         mold = {"product_id": pid, "request": args.get("request_text", ""), "answers": answers,
+                "tools": tools_map,
                 "policy": pol.to_dict(), "defaults": defaults, "decisions": decisions,
                 "success": "70% routine tickets closed without a person; zero policy breaches"}
         self.store.put("molds", pid, mold)
@@ -416,6 +588,113 @@ class Factory:
         if os.environ.get("DATA_DIR", "").strip():
             return config.data_dir()
         return os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+
+    def _assert_order_exists(self, order_key: str, order_id: str, run_id: str) -> dict:
+        """Guard: refuse to build or commit a product before a Sim Hours order exists."""
+        rec = self.store.get("orders", order_key)
+        if not rec:
+            _, rec = self._find_order(order_id, run_id)
+        if not rec or not rec.get("order_id"):
+            raise RuntimeError("Refusing to build or commit product before a Sim Hours order exists")
+        return rec
+
+    def _ensure_product_repo(self, pid: str) -> str:
+        """Create/initialize product repo under <artifact_base>/products/<pid>."""
+        repo_path = os.path.join(self._artifact_base(), "products", pid)
+        os.makedirs(repo_path, exist_ok=True)
+        if not os.path.exists(os.path.join(repo_path, ".git")):
+            subprocess.check_output(["git", "init", "-q", repo_path], stderr=subprocess.DEVNULL)
+        return repo_path
+
+    def _open_issue(self, repo_path: str, pid: str, run_id: str, title: str, body: str) -> int:
+        """Open an issue from code (issue file in repo, plus optional remote note if configured)."""
+        issues_dir = os.path.join(repo_path, "issues")
+        os.makedirs(issues_dir, exist_ok=True)
+        existing = []
+        for fn in os.listdir(issues_dir):
+            m = re.match(r"issue-(\d+)\.md$", fn)
+            if m:
+                existing.append(int(m.group(1)))
+        num = (max(existing) + 1) if existing else 1
+        remote = config.git_remote()
+        remote_line = f"Remote: {remote}" if remote else "Remote: local-only"
+        content = "\n".join([
+            f"# Issue #{num}: {title}",
+            "",
+            f"- Product: {pid}",
+            f"- Run: {run_id}",
+            f"- Status: open",
+            f"- {remote_line}",
+            "",
+            body,
+            "",
+        ])
+        with open(os.path.join(issues_dir, f"issue-{num}.md"), "w", encoding="utf-8") as f:
+            f.write(content)
+        self.store.put("issues", f"{pid}:{run_id}:{num}", {
+            "issue": num, "product": pid, "run_id": run_id, "title": title, "status": "open",
+        })
+        return num
+
+    def _write_mold_code(self, repo_path: str, pid: str, mold: dict, pol: Policy) -> None:
+        """Write mold artifacts and generated product app code into the product repo."""
+        with open(os.path.join(repo_path, "mold.json"), "w", encoding="utf-8") as f:
+            json.dump(mold, f, indent=2, default=str)
+        # Keep MOLD.md in sync inside the product repo
+        self._write_mold_files(pid, mold)
+        app_code = (
+            '"""Generated product app built from mold.json (deterministic policy runner)."""\n'
+            "import json\n"
+            "import os\n"
+            "from harness.policy import Case, Line, Policy, decide\n\n"
+            "def load_mold():\n"
+            "    here = os.path.dirname(__file__)\n"
+            '    with open(os.path.join(here, "mold.json"), encoding="utf-8") as f:\n'
+            "        return json.load(f)\n\n"
+            "def load_policy() -> Policy:\n"
+            "    return Policy.from_dict(load_mold())\n\n"
+            "def evaluate(case: Case):\n"
+            "    return decide(case, load_policy())\n"
+        )
+        with open(os.path.join(repo_path, "app.py"), "w", encoding="utf-8") as f:
+            f.write(app_code)
+        readme = (
+            f"# {pid}\n\n"
+            f"Generated product repo for `{pid}` (policy version `{pol.version}`).\n"
+            f"Rules and tool mappings are loaded from `mold.json` via `Policy.from_dict`.\n"
+        )
+        with open(os.path.join(repo_path, "README.md"), "w", encoding="utf-8") as f:
+            f.write(readme)
+
+    def _commit_code(self, repo_path: str, issue_num: int, run_id: str, summary: str) -> str:
+        """Commit product repo changes using explicit harness git identity (no global config)."""
+        subprocess.check_output(["git", "-C", repo_path, "add", "-A"], stderr=subprocess.DEVNULL)
+        msg = f"#{issue_num} run={run_id or 'local'}: {summary}"
+        status = subprocess.check_output(["git", "-C", repo_path, "status", "--porcelain"], text=True).strip()
+        cmd = [
+            "git", "-C", repo_path,
+            "-c", f"user.name={_HARNESS_GIT_NAME}",
+            "-c", f"user.email={_HARNESS_GIT_EMAIL}",
+            "-c", "commit.gpgsign=false",
+            "commit",
+        ]
+        if not status:
+            cmd.append("--allow-empty")
+        cmd.extend(["-m", msg])
+        subprocess.check_output(cmd, stderr=subprocess.DEVNULL)
+        return subprocess.check_output(["git", "-C", repo_path, "rev-parse", "HEAD"], text=True).strip()
+
+    def _build_product_repo(self, *, order_key: str, order_id: str, pid: str, run_id: str,
+                            mold: dict, pol: Policy, issue_title: str, summary: str) -> tuple[str, str]:
+        self._assert_order_exists(order_key, order_id, run_id)
+        repo_path = self._ensure_product_repo(pid)
+        issue_num = self._open_issue(
+            repo_path, pid, run_id, issue_title,
+            f"Build version {pol.version} from mold.json (approval_limit={pol.approval_limit}, return_window={pol.return_window}, label_fee={pol.label_fee}).",
+        )
+        self._write_mold_code(repo_path, pid, mold, pol)
+        commit_sha = self._commit_code(repo_path, issue_num, run_id, summary)
+        return repo_path, commit_sha
 
     def _write_conversations(self, pid: str, run_id: str, answers: list[dict]) -> None:
         base = self._artifact_base()
@@ -498,10 +777,39 @@ class Factory:
             if not changes:
                 raise WorldError("Could not understand the change order; nothing was changed.")
             new = evolve(old, new_version, **changes)
-            stage.record(product=pid, stage="build", run_id=run_id, model="none", tokens_in=0, tokens_out=0, cost_usd=None,
-                         started_at=t0, ended_at=time.time(), status="ok",
-                         input_obj={"old": old.to_dict(), "request": args.get("request_text","")},
-                         output_obj={"version": new_version, "changes": list(changes.keys()), "unknown": unknown}, commit="")
+            repo_commit = ""
+            repo_path = product.get("repo_path", "")
+            mold = self.store.get("molds", pid) or product.get("mold") or {}
+            mold = dict(mold)
+            mold["policy"] = new.to_dict()
+            mold["run_id"] = run_id
+            self.store.put("molds", pid, mold)
+            if _live(product.get("world") or {}):
+                try:
+                    repo_path, repo_commit = self._build_product_repo(
+                        order_key=order_key, order_id=order_id, pid=pid, run_id=run_id,
+                        mold=mold, pol=new, issue_title=f"Change order {new_version}",
+                        summary=f"change order {new_version}",
+                    )
+                    stage.record(product=pid, stage="build", run_id=run_id, model="none", tokens_in=0, tokens_out=0, cost_usd=None,
+                                 started_at=t0, ended_at=time.time(), status="ok",
+                                 input_obj={"old": old.to_dict(), "request": args.get("request_text", "")},
+                                 output_obj={"version": new_version, "changes": list(changes.keys()), "unknown": unknown, "repo_path": repo_path, "commit": repo_commit},
+                                 commit=repo_commit)
+                except Exception as build_err:
+                    err_txt = f"{type(build_err).__name__}: {build_err}"[:400]
+                    self.store.put("gaps", f"{pid}:{run_id}:build:{new_version}", {
+                        "product": pid, "run_id": run_id, "stage": "build", "version": new_version, "error": err_txt,
+                    })
+                    stage.record(product=pid, stage="build", run_id=run_id, model="none", tokens_in=0, tokens_out=0, cost_usd=None,
+                                 started_at=t0, ended_at=time.time(), status="failed",
+                                 input_obj={"old": old.to_dict(), "request": args.get("request_text", "")},
+                                 output_obj={"error": err_txt, "version": new_version}, commit="", note=err_txt)
+            else:
+                stage.record(product=pid, stage="build", run_id=run_id, model="none", tokens_in=0, tokens_out=0, cost_usd=None,
+                             started_at=t0, ended_at=time.time(), status="ok",
+                             input_obj={"old": old.to_dict(), "request": args.get("request_text", "")},
+                             output_obj={"version": new_version, "changes": list(changes.keys()), "unknown": unknown}, commit="")
             _set(self.store, order_key, state="testing", stage=f"gate on {new_version}")
             t0 = time.time()
             fails = run_gate(examples_v2(), new) if new.approval_limit == D("150") and new.holiday_window == 45 \
@@ -516,14 +824,14 @@ class Factory:
                          input_obj=new.to_dict(), output_obj={"passes": True}, commit="")
             _set(self.store, order_key, state="deploying", stage=f"starting {new_version} beside {old.version}")
             t0 = time.time()
-            sha = hashlib.sha1((_sha() + new_version).encode()).hexdigest()
+            sha = repo_commit or hashlib.sha1((_sha() + new_version).encode()).hexdigest()
             effective = args.get("virtual_now")
             from .examples import examples_v1 as _ex
             from .policy import decide
             decide(_ex()[0][1], new)                  # health check: the new version must make a decision first
             # ---- the switch: one atomic write. Before it the old version serves; after it the new one. ----
             self.store.put(f"versions:{pid}", new_version, {"policy": new.to_dict(), "effective_at": effective,
-                                                            "status": "live", "commit_sha": sha})
+                                                            "status": "live", "commit_sha": sha, "repo_path": repo_path})
             product["live_version"] = new_version
             self.store.put("products", pid, product)
             if _live(product["world"]):
