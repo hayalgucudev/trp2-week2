@@ -834,14 +834,21 @@ class Factory:
             t0 = time.time()
             sha = repo_commit or hashlib.sha1((_sha() + new_version).encode()).hexdigest()
             effective = args.get("virtual_now")
+            # Stage the new version beside the live version; old version keeps serving until switch.
+            self.store.put(f"versions:{pid}", new_version, {
+                "policy": new.to_dict(), "effective_at": effective,
+                "status": "staging", "commit_sha": sha, "repo_path": repo_path,
+            })
             from .examples import examples_v1 as _ex
             from .policy import decide
             decide(_ex()[0][1], new)                  # health check: the new version must make a decision first
             # ---- the switch: one atomic write. Before it the old version serves; after it the new one. ----
-            self.store.put(f"versions:{pid}", new_version, {"policy": new.to_dict(), "effective_at": effective,
-                                                            "status": "live", "commit_sha": sha, "repo_path": repo_path})
             product["live_version"] = new_version
-            self.store.put("products", pid, product)
+            self.store.atomic_switch(
+                pid, new_version,
+                {"policy": new.to_dict(), "effective_at": effective, "status": "live", "commit_sha": sha, "repo_path": repo_path},
+                product,
+            )
             if _live(product["world"]):
                 factory = WorldClient(product["world"]["mcp_url"], product["world"]["factory_token"],
                                       label="practice")

@@ -17,6 +17,8 @@ A SECOND KIND OF DELIVERY: approval.decided
 from __future__ import annotations
 
 import hashlib
+import json
+import os
 import re
 import threading
 import time
@@ -359,6 +361,38 @@ class Desk:
         return Policy.from_dict(chosen["policy"]), chosen
 
     # ----- entry point from the front door -----
+    def _deliveries_base(self) -> str:
+        if os.environ.get("SIMHOURS_WORKDIR", "").strip():
+            return config.workdir()
+        if os.environ.get("DATA_DIR", "").strip():
+            return config.data_dir()
+        return os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+
+    def _log_delivery(self, args: dict, result: dict, duration_s: float) -> None:
+        try:
+            pid = str(args.get("product_id") or "")
+            prod = self.store.get("products", pid) if pid else None
+            run_id = str((prod or {}).get("run_id") or args.get("run_id") or "default")
+            base = self._deliveries_base()
+            d = os.path.join(base, "deliveries")
+            os.makedirs(d, exist_ok=True)
+            path = os.path.join(d, f"{run_id}.jsonl")
+            row = {
+                "request_id": result.get("request_id", ""),
+                "product_id": pid,
+                "run_id": run_id,
+                "kind": str(args.get("kind") or ""),
+                "version": result.get("served_by_version", ""),
+                "status": result.get("status", ""),
+                "virtual_now": args.get("virtual_now"),
+                "ts": time.time(),
+                "duration_s": round(duration_s, 6),
+            }
+            with self._locks_guard, open(path, "a", encoding="utf-8") as f:
+                f.write(json.dumps(row, default=str) + "\n")
+        except Exception:
+            pass
+
     def deliver(self, args: dict) -> dict:
         pid = args.get("product_id") or ""
         rid = str(args.get("request_id") or "")
@@ -370,14 +404,18 @@ class Desk:
             cached = self.store.get("deliveries", key)
             if cached:
                 return cached
+            t0 = time.time()
             try:
                 result = self._process(args)
             except (WorldUnavailable, WorldError) as e:
                 log.capture("deliver_failed", request_id=rid, error=str(e)[:300])
                 self._queue_retry(args)
-                return {"request_id": rid, "status": "deferred", "served_by_version": "",
-                        "summary": "A service was unavailable; the request is queued and will be retried."}
+                out = {"request_id": rid, "status": "deferred", "served_by_version": "",
+                       "summary": "A service was unavailable; the request is queued and will be retried."}
+                self._log_delivery(args, out, time.time() - t0)
+                return out
             self.store.put("deliveries", key, result)
+            self._log_delivery(args, result, time.time() - t0)
             return result
 
     def _lock_for(self, key):
@@ -394,8 +432,10 @@ class Desk:
             time.sleep(10)
             try:
                 with self._lock_for(k):
+                    t0 = time.time()
                     result = self._process(args)
                     self.store.put("deliveries", k, result)
+                    self._log_delivery(args, result, time.time() - t0)
                 log.capture("deliver_recovered", key=k)
                 return
             except (WorldUnavailable, WorldError):

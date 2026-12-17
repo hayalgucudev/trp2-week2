@@ -39,6 +39,23 @@ class Store:
             self.db.execute("INSERT OR REPLACE INTO docs VALUES (?,?,?,?)",
                             (kind, key, json.dumps(obj, default=str), time.time()))
 
+    def atomic_switch(self, pid: str, new_version: str, version_obj: dict, product_obj: dict) -> None:
+        """Promote a staged version to live and update the product pointer in one SQLite transaction."""
+        now = time.time()
+        v_json = json.dumps(version_obj, default=str)
+        p_json = json.dumps(product_obj, default=str)
+        with self.lock:
+            self.db.execute("BEGIN IMMEDIATE")
+            try:
+                self.db.execute("INSERT OR REPLACE INTO docs VALUES (?,?,?,?)",
+                                (f"versions:{pid}", new_version, v_json, now))
+                self.db.execute("INSERT OR REPLACE INTO docs VALUES (?,?,?,?)",
+                                ("products", pid, p_json, now))
+                self.db.execute("COMMIT")
+            except Exception:
+                self.db.execute("ROLLBACK")
+                raise
+
     def delete(self, kind: str, key: str) -> None:
         with self.lock:
             self.db.execute("DELETE FROM docs WHERE kind=? AND key=?", (kind, key))
