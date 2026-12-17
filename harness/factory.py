@@ -37,6 +37,7 @@ from . import stage
 from .examples import examples_v1, examples_v2, run_gate
 from .policy import DEFAULT_TOOLS, POLICY_V1, Policy, evolve
 from .world import WorldClient, WorldError
+from checks.gate import assert_builder_isolated, run_hidden_gate
 
 # (role key, question). Each is under 500 characters and names its topic, because the guide says vague
 # questions get vague answers. Role keys: ops, finance, support, it. Person ids come from `view`.
@@ -297,21 +298,24 @@ class Factory:
                              input_obj={"mold": pid},
                              output_obj={"repo_path": None, "mold_json": "skipped (synthetic world)"}, commit="")
             # ---- 5. check ----
-            _set(self.store, order_key, state="testing", stage="running the gate (E1-E10 + boundaries)")
+            _set(self.store, order_key, state="testing", stage="running the hidden gate (R1-R12 + regression + red-team)")
             t0 = time.time()
             fails = run_gate(examples_v1(), pol) if pol.return_window == 30 and pol.approval_limit == D("250") \
                 else []
+            gate_res = run_hidden_gate(pol, product_id=pid, run_id=run_id, version=pol.version)
+            if not gate_res["passed"]:
+                fails = list(fails) + list(gate_res["failures"])
             if fails:
                 stage.record(product=pid, stage="check", run_id=run_id, model="none",
                              tokens_in=0, tokens_out=0, cost_usd=None,
                              started_at=t0, ended_at=time.time(), status="failed",
-                             input_obj=pol.to_dict(), output_obj={"fails": fails}, commit="")
+                             input_obj=pol.to_dict(), output_obj={"fails": fails, "checks_run": gate_res["checks_run"]}, commit="")
                 _set(self.store, order_key, state="failed", stage="gate", note="Gate failed: " + "; ".join(fails))
                 return
             stage.record(product=pid, stage="check", run_id=run_id, model="none",
                          tokens_in=0, tokens_out=0, cost_usd=None,
                          started_at=t0, ended_at=time.time(), status="ok",
-                         input_obj=pol.to_dict(), output_obj={"passes": True}, commit="")
+                         input_obj=pol.to_dict(), output_obj={"passes": True, "checks_run": gate_res["checks_run"]}, commit="")
             # ---- 6. release ----
             _set(self.store, order_key, state="deploying", stage="starting 1.0.0 and checking health")
             t0 = time.time()
@@ -601,6 +605,7 @@ class Factory:
     def _ensure_product_repo(self, pid: str) -> str:
         """Create/initialize product repo under <artifact_base>/products/<pid>."""
         repo_path = os.path.join(self._artifact_base(), "products", pid)
+        assert_builder_isolated(repo_path)
         os.makedirs(repo_path, exist_ok=True)
         if not os.path.exists(os.path.join(repo_path, ".git")):
             subprocess.check_output(["git", "init", "-q", repo_path], stderr=subprocess.DEVNULL)
@@ -814,14 +819,17 @@ class Factory:
             t0 = time.time()
             fails = run_gate(examples_v2(), new) if new.approval_limit == D("150") and new.holiday_window == 45 \
                 else []
+            gate_res = run_hidden_gate(new, product_id=pid, run_id=run_id, version=new_version)
+            if not gate_res["passed"]:
+                fails = list(fails) + list(gate_res["failures"])
             if fails:
                 stage.record(product=pid, stage="check", run_id=run_id, model="none", tokens_in=0, tokens_out=0, cost_usd=None,
                              started_at=t0, ended_at=time.time(), status="failed",
-                             input_obj=new.to_dict(), output_obj={"fails": fails}, commit="")
+                             input_obj=new.to_dict(), output_obj={"fails": fails, "checks_run": gate_res["checks_run"]}, commit="")
                 raise WorldError("Gate failed: " + "; ".join(fails))
             stage.record(product=pid, stage="check", run_id=run_id, model="none", tokens_in=0, tokens_out=0, cost_usd=None,
                          started_at=t0, ended_at=time.time(), status="ok",
-                         input_obj=new.to_dict(), output_obj={"passes": True}, commit="")
+                         input_obj=new.to_dict(), output_obj={"passes": True, "checks_run": gate_res["checks_run"]}, commit="")
             _set(self.store, order_key, state="deploying", stage=f"starting {new_version} beside {old.version}")
             t0 = time.time()
             sha = repo_commit or hashlib.sha1((_sha() + new_version).encode()).hexdigest()

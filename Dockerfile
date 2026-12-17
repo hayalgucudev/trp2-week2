@@ -8,7 +8,9 @@ RUN apt-get update \
  && rm -rf /var/lib/apt/lists/* \
  && pip install --no-cache-dir tzdata
 COPY harness ./harness
+COPY checks ./checks
 COPY tools ./tools
+COPY pricing.json ./pricing.json
 ENV PYTHONUNBUFFERED=1 PORT=8080
 # Defaults; sandbox supplies SIMHOURS_* env vars. Missing vars must not crash startup.
 ENV REPO_URL=https://github.com/hayalgucudev/trp2-week2

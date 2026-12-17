@@ -127,25 +127,25 @@ def export_to_repo(*, force: bool = False) -> dict:
     repo = _repo_root()
     src_root = config.workdir()
     copied = {"ledger": 0, "deliveries": 0, "git_log": False, "source": src_root, "dest": repo}
-    # ledger
-    src_ledger = os.path.join(src_root, "ledger", "ledger.jsonl")
-    dst_ledger = os.path.join(repo, "ledger", "ledger.jsonl")
-    if os.path.exists(src_ledger) and os.path.abspath(src_ledger) != os.path.abspath(dst_ledger):
-        os.makedirs(os.path.dirname(dst_ledger), exist_ok=True)
-        rows = []
-        if os.path.exists(dst_ledger):
-            with open(dst_ledger, encoding="utf-8") as f:
-                rows = f.read().splitlines()
-        with open(src_ledger, encoding="utf-8") as f:
-            new = f.read().splitlines()
-        # append only unseen lines
-        seen = set(rows)
-        with open(dst_ledger, "a", encoding="utf-8") as f:
-            for line in new:
-                if line and line not in seen:
-                    f.write(line + "\n")
-                    copied["ledger"] += 1
-                    seen.add(line)
+    # ledger (ledger.jsonl and gate.jsonl)
+    for fname in ("ledger.jsonl", "gate.jsonl"):
+        src_ledger = os.path.join(src_root, "ledger", fname)
+        dst_ledger = os.path.join(repo, "ledger", fname)
+        if os.path.exists(src_ledger) and os.path.abspath(src_ledger) != os.path.abspath(dst_ledger):
+            os.makedirs(os.path.dirname(dst_ledger), exist_ok=True)
+            rows = []
+            if os.path.exists(dst_ledger):
+                with open(dst_ledger, encoding="utf-8") as f:
+                    rows = f.read().splitlines()
+            with open(src_ledger, encoding="utf-8") as f:
+                new = f.read().splitlines()
+            seen = set(rows)
+            with open(dst_ledger, "a", encoding="utf-8") as f:
+                for line in new:
+                    if line and line not in seen:
+                        f.write(line + "\n")
+                        copied["ledger"] += 1
+                        seen.add(line)
     # deliveries
     src_del = os.path.join(src_root, "deliveries")
     dst_del = os.path.join(repo, "deliveries")
