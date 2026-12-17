@@ -95,12 +95,25 @@ class ModelClient:
 
     def _append_ledger(self, row: dict) -> None:
         row = dict(row)
-        row.setdefault("ts", round(time.time(), 3))
-        path = self._ledger_path()
-        line = json.dumps(row, default=str)
         with self._lock:
-            with open(path, "a", encoding="utf-8") as f:
-                f.write(line + "\n")
+            stage.record(
+                kind="model_call",
+                product=str(row.get("product") or ""),
+                stage=str(row.get("stage") or "model"),
+                run_id=str(row.get("run_id") or ""),
+                model=str(row.get("model") or "none"),
+                tokens_in=int(row.get("tokens_in") or 0),
+                tokens_out=int(row.get("tokens_out") or 0),
+                cost_usd=row.get("cost_usd"),
+                started_at=row.get("started_at"),
+                ended_at=row.get("ended_at"),
+                status=str(row.get("status") or "ok"),
+                input_obj={"input_hash": row.get("input_hash", "")},
+                output_obj={"output_hash": row.get("output_hash", ""), "error": row.get("error")},
+                commit=str(row.get("commit") or ""),
+                note=str(row.get("cost_note") or row.get("error") or "")[:500],
+                cost_source=str(row.get("cost_source") or ""),
+            )
 
     def _resolve_model(self) -> str:
         # Read model name from /v1/models when available, else env var; no hard-coded model.
@@ -230,11 +243,11 @@ class ModelClient:
             self.calls += 1
             self.input_tokens += inp
             self.output_tokens += out
-        note = None if cost is not None else "not measured (model not in pricing.json)"
+        note = "not measured (model not in pricing.json)" if cost is None else ""
         self._append_ledger({
             "product": product, "stage": stage, "run_id": run_id, "model": model,
             "tokens_in": inp, "tokens_out": out, "cost_usd": cost,
-            "cost_source": cost_source, **({"cost_note": note} if note else {}),
+            "cost_source": cost_source, "cost_note": note,
             "started_at": started, "ended_at": time.time(), "status": "ok",
             "input_hash": "", "output_hash": "", "commit": ""})
         log.capture("model_call", stage=stage, model=model, tokens_in=inp, tokens_out=out,

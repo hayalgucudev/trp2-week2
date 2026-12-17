@@ -234,10 +234,11 @@ class Factory:
                                              "mold": mold})
             self.store.put(f"versions:{pid}", pol.version, {"policy": pol.to_dict(), "effective_at": None,
                                                             "status": "live", "commit_sha": sha})
+            default_names = [d.get("field") for d in (mold.get("defaults") or []) if isinstance(d, dict)]
             release = {"product_id": pid, "version": pol.version, "repo_url": config.repo_url(), "commit_sha": sha,
                        "run_id": run_id, "virtual_now": args.get("virtual_now"),
                        "notes": "Deterministic refund desk. Defaults marked in mold: " +
-                                ", ".join(mold["defaults"] or ["none"])}
+                                ", ".join(default_names or ["none"])}
             if config.public_url():
                 release["webhook_url"] = config.public_url() + "/webhook"
                 release["endpoints"] = {"health": config.public_url() + "/health"}
@@ -256,6 +257,11 @@ class Factory:
                          started_at=time.time(), ended_at=time.time(), status="error",
                          input_obj={"order_id": order_id}, output_obj={"error": str(e)[:300]}, commit="")
             _set(self.store, order_key, state="failed", stage="error", note=str(e)[:300])
+        finally:
+            try:
+                stage.export_to_repo()
+            except Exception:
+                pass
 
     def _discover(self, factory, order_id, args, pid):
         answers = []
@@ -282,15 +288,30 @@ class Factory:
         people = [p for p in people if isinstance(p, dict)] or FALLBACK_PEOPLE
         budget = 60
         seen_q = set()
-        def ask(pid_, key, q):
+        asked_norm = set()
+
+        def norm_q(q):
+            return re.sub(r"\s+", " ", str(q).strip().lower())
+
+        def ask(pid_, key, q, *, record_unasked=False):
             nonlocal budget
             q = str(q)[:500]
-            if not q or budget <= 0 or not factory or not pid_:
+            nq = norm_q(q)
+            if not q:
                 return
-            sig = (pid_, q)
-            if sig in seen_q:
+            sig = (pid_, nq)
+            if nq in asked_norm or sig in seen_q:
+                return
+            if budget <= 0:
+                return
+            if not factory or not pid_:
+                if record_unasked:
+                    seen_q.add(sig); asked_norm.add(nq); budget -= 1
+                    answers.append({"persona": key, "persona_id": pid_ or "", "question": q,
+                                    "answer": "(not asked: no live world/persona id; default may apply)"})
                 return
             seen_q.add(sig)
+            asked_norm.add(nq)
             budget -= 1
             try:
                 ans = factory.call("ask_person", {"persona_id": pid_, "question": q})
@@ -305,36 +326,86 @@ class Factory:
             # topic-specific named questions
             for k, q in QUESTIONS:
                 if k == key:
-                    ask(pid_, key, q)
-            # all suggested questions (<=500 chars each)
+                    ask(pid_, key, q, record_unasked=not factory)
+            # all suggested questions (<=500 chars each), never repeated
             for q in (person.get("suggested_questions") or []):
-                ask(pid_, key, q)
+                ask(pid_, key, q, record_unasked=not factory)
+
+        # Follow-up questions: vary based on missing/unclear signals and never repeat.
+        def has_answer(key, pat):
+            return any(a["persona"] == key and re.search(pat, a.get("answer",""), re.I) for a in answers)
+        followups = []
+        if not has_answer("finance", r"\$\s?\d{2,5}"):
+            followups.append(("finance", "For finance: state the exact dollar approval limit as a number (for example $250). If the amount is exactly at that limit, is approval required?"))
+        if not has_answer("support", r"\d{1,3}[- ]days?"):
+            followups.append(("support", "For support: what is the return/refund window in whole days, and do we count from delivery date or purchase date?"))
+        if not has_answer("finance", r"label|\$\s?\d{1,2}"):
+            followups.append(("finance", "For finance: is there a return label/shipping fee amount in dollars to deduct for customer-fault returns? Give the dollar amount."))
+        if not has_answer("it", r"idempot"):
+            followups.append(("it", "For IT: which actions must use idempotency keys so retries do not double-send or double-refund?"))
+        for key, q in followups:
+            person = next((p for p in people if role_key(p) == key), None)
+            if not person:
+                continue
+            pid_ = person.get("id") or person.get("persona_id") or person.get("person_id")
+            ask(pid_, key, q, record_unasked=not factory)
+
         self._write_conversations(pid, args.get("run_id", ""), answers)
-        defaults, parsed = [], {}
+        defaults, parsed, decisions = [], {}, []
 
-        def grab(name, source, pattern, cast, default):
-            m = re.search(pattern, source, re.I)
-            if m and next((g for g in m.groups() if g), None):
-                parsed[name] = cast(next(g for g in m.groups() if g))
-            else:
-                parsed[name] = default
-                defaults.append(name)
-
-        # Only values that matter for money are parsed, each from the ONE answer that is about it, with a
-        # tight pattern. If the answer does not clearly say it, we keep the brief's default and mark it.
         def ans_for(key, keyword):
             return " ".join(a["answer"] for a in answers if a["persona"] == key and keyword in a["question"])
 
+        def ans_index_for(key, keyword, pattern):
+            for i, a in enumerate(answers, 1):
+                if a["persona"] == key and keyword in a["question"] and re.search(pattern, a.get("answer",""), re.I):
+                    return i, a
+            # fallback: any answer from same persona matching pattern
+            for i, a in enumerate(answers, 1):
+                if a["persona"] == key and re.search(pattern, a.get("answer",""), re.I):
+                    return i, a
+            return None, None
+
+        def grab(name, source, pattern, cast, default, *, persona, keyword, why_default):
+            m = re.search(pattern, source, re.I)
+            qidx, ans = ans_index_for(persona, keyword, pattern)
+            # also find the question line for this topic even if answer didn't match
+            topic_qidx = None
+            for i, a in enumerate(answers, 1):
+                if a["persona"] == persona and keyword.lower() in str(a.get("question","")).lower():
+                    topic_qidx = i
+                    if ans is None:
+                        ans = a
+                    break
+            if m and next((g for g in m.groups() if g), None):
+                val = cast(next(g for g in m.groups() if g))
+                parsed[name] = val
+                evidence = f"conversations/{pid}/{args.get('run_id','run')}.md#Q{qidx or topic_qidx}" if (qidx or topic_qidx) else f"conversations/{pid}/{args.get('run_id','run')}.md#Q1"
+                decisions.append({"field": name, "value": str(val), "source": "confirmed", "evidence": evidence,
+                                  "quote": (ans.get("answer","")[:180] if ans else source[:180])})
+            else:
+                parsed[name] = default
+                defaults.append({"field": name, "value": str(default), "why": why_default})
+                evidence = f"conversations/{pid}/{args.get('run_id','run')}.md#Q{topic_qidx}" if topic_qidx else f"conversations/{pid}/{args.get('run_id','run')}.md#Q1"
+                decisions.append({"field": name, "value": str(default), "source": "default",
+                                  "evidence": evidence,
+                                  "why": why_default})
+
+        # Only values that matter for money are parsed, each from the ONE answer that is about it, with a
+        # tight pattern. If the answer does not clearly say it, we keep the brief's default and mark it.
         grab("approval_limit", ans_for("finance", "need approval"),
-             r"(?:approv\w*|limit|above|over|exceed\w*)[^$]{0,60}\$\s?(\d{2,5})", D, D("250"))
+             r"(?:approv\w*|limit|above|over|exceed\w*)[^$]{0,60}\$\s?(\d{2,5})", D, D("250"),
+             persona="finance", keyword="need approval", why_default="No clear dollar approval limit was confirmed in discovery; kept safe baseline $250.")
         grab("return_window", ans_for("support", "every return rule"),
-             r"(\d{1,3})[- ]days?\b[^.]{0,40}(?:refund|return)", int, 30)
+             r"(\d{1,3})[- ]days?\b[^.]{0,40}(?:refund|return)", int, 30,
+             persona="support", keyword="every return rule", why_default="No clear return window in days was confirmed in discovery; kept safe baseline 30 days.")
         grab("label_fee", ans_for("finance", "Which fees"),
-             r"\$\s?(\d{1,2})\b[^.]{0,30}label|label[^.$]{0,40}\$\s?(\d{1,2})\b", D, D("8"))
+             r"\$\s?(\d{1,2})\b[^.]{0,30}label|label[^.$]{0,40}\$\s?(\d{1,2})\b", D, D("8"),
+             persona="finance", keyword="Which fees", why_default="No clear label fee amount was confirmed in discovery; kept safe baseline $8.")
         pol = evolve(POLICY_V1, "1.0.0", approval_limit=parsed["approval_limit"],
                      return_window=parsed["return_window"], label_fee=parsed["label_fee"])
         mold = {"product_id": pid, "request": args.get("request_text", ""), "answers": answers,
-                "policy": pol.to_dict(), "defaults": defaults,
+                "policy": pol.to_dict(), "defaults": defaults, "decisions": decisions,
                 "success": "70% routine tickets closed without a person; zero policy breaches"}
         self.store.put("molds", pid, mold)
         return answers, mold
@@ -363,27 +434,41 @@ class Factory:
 
     def _write_mold_files(self, pid: str, mold: dict) -> None:
         base = self._artifact_base()
-        d = os.path.join(base, "products", pid)
-        os.makedirs(d, exist_ok=True)
+        prod_dir = os.path.join(base, "products", pid)
+        os.makedirs(prod_dir, exist_ok=True)
         # machine-readable mold
-        with open(os.path.join(d, "mold.json"), "w", encoding="utf-8") as f:
+        with open(os.path.join(prod_dir, "mold.json"), "w", encoding="utf-8") as f:
             json.dump(mold, f, indent=2, default=str)
         # human-readable mold
         pol = mold.get("policy") or {}
-        defaults = set(mold.get("defaults") or [])
+        decisions = mold.get("decisions") or []
+        default_fields = {d.get("field") for d in (mold.get("defaults") or []) if isinstance(d, dict)}
         lines = [f"# Mold: {pid}", "", f"Product: {pid}", f"Request: {mold.get('request','')}", "",
                  "## Rules / thresholds", ""]
+        decision_by_field = {dec.get("field"): dec for dec in decisions}
+        fallback_src = f"conversations/{pid}/{mold.get('run_id','run')}.md"
         for k, v in pol.items():
-            mark = "DEFAULT" if k in defaults else "CONFIRMED"
-            lines.append(f"- {k}: {v}  [{mark}]")
+            dec = decision_by_field.get(k) or {}
+            if k in default_fields:
+                lines.append(f"- {k}: {v}  [DEFAULT: {dec.get('why','no clear answer was captured')}] (source: {dec.get('evidence', fallback_src)})")
+            else:
+                lines.append(f"- {k}: {v}  [CONFIRMED] (source: {dec.get('evidence', fallback_src)})")
         lines += ["", "## Decisions with evidence", ""]
+        for i, dec in enumerate(decisions, 1):
+            lines.append(f"- D{i}: {dec.get('field')}={dec.get('value')} source={dec.get('source')} evidence={dec.get('evidence')}")
+            if dec.get("source") == "default":
+                lines.append(f"  - DEFAULT: {dec.get('why','no clear answer was captured')}")
+            elif dec.get("quote"):
+                lines.append(f"  - quote: {str(dec.get('quote'))[:180]}")
+        lines += ["", "## Conversation answers", ""]
         for i, a in enumerate(mold.get("answers") or [], 1):
-            lines.append(f"- D{i} ({a.get('persona')}): {str(a.get('answer',''))[:180]} (source: conversations/{pid}/{mold.get('run_id','run')}.md#Q{i})")
-        if defaults:
+            lines.append(f"- Q{i} ({a.get('persona')}): {str(a.get('answer',''))[:180]} (source: conversations/{pid}/{mold.get('run_id','run')}.md#Q{i})")
+        if default_fields:
             lines += ["", "## Defaults (not explicitly confirmed)", ""]
-            for dname in sorted(defaults):
-                lines.append(f"- DEFAULT: {dname} kept from safe baseline because no clear answer was captured.")
-        with open(os.path.join(d, "MOLD.md"), "w", encoding="utf-8") as f:
+            for dname in sorted(default_fields):
+                dec = decision_by_field.get(dname) or {}
+                lines.append(f"- DEFAULT: {dname} — {dec.get('why','no clear answer was captured')}")
+        with open(os.path.join(prod_dir, "MOLD.md"), "w", encoding="utf-8") as f:
             f.write("\n".join(lines) + "\n")
 
     # ----------------------------------------------------------- change order
@@ -462,6 +547,11 @@ class Factory:
                          started_at=time.time(), ended_at=time.time(), status="error",
                          input_obj={"order_id": order_id}, output_obj={"error": str(e)[:300]}, commit="")
             _set(self.store, order_key, state="failed", stage="error", note=str(e)[:300])
+        finally:
+            try:
+                stage.export_to_repo()
+            except Exception:
+                pass
 
 
 _MONTHS = {m: i for i, m in enumerate(

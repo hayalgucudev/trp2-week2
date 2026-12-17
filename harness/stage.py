@@ -55,10 +55,20 @@ def record(*, product: str, stage: str, run_id: str = "", model: str = "none",
            tokens_in: int = 0, tokens_out: int = 0, cost_usd=None,
            started_at: float | None = None, ended_at: float | None = None,
            status: str = "ok", input_obj: Any = "", output_obj: Any = "",
-           commit: str = "", note: str = "") -> dict:
+           commit: str = "", note: str = "", kind: str = "stage",
+           cost_source: str = "") -> dict:
     started = float(started_at if started_at is not None else time.time())
     ended = float(ended_at if ended_at is not None else time.time())
+    kind = str(kind or "stage")
+    if kind not in ("stage", "model_call"):
+        raise ValueError(f"unknown ledger kind: {kind}")
+    # Stage rows never carry token/cost accounting; only model_call rows do.
+    if kind == "stage":
+        tokens_in = 0
+        tokens_out = 0
+        cost_usd = None
     row = {
+        "kind": kind,
         "product": str(product),
         "stage": str(stage),
         "run_id": str(run_id),
@@ -75,6 +85,8 @@ def record(*, product: str, stage: str, run_id: str = "", model: str = "none",
     }
     if row["cost_usd"] is None:
         row["cost_note"] = "not measured"
+    if cost_source:
+        row["cost_source"] = str(cost_source)
     if note:
         row["note"] = note[:500]
     path = ledger_path()
@@ -83,21 +95,49 @@ def record(*, product: str, stage: str, run_id: str = "", model: str = "none",
     return row
 
 
-def export_to_repo() -> dict:
-    """Copy sandbox workdir artifacts into repo-side folders (ledger/, deliveries/ gitignored data stays local).
-    This makes evidence available for RESULTS/RELEASES generation."""
+def stage_cost(rows: list[dict], *, product: str, stage_name: str, run_id: str = "") -> dict:
+    """Sum model_call costs for a stage. Stage cost is derived, never stored as money-bearing stage row."""
+    total = 0.0
+    measured = True
+    calls = 0
+    for r in rows:
+        if r.get("kind") != "model_call":
+            continue
+        if r.get("product") != product or r.get("stage") != stage_name:
+            continue
+        if run_id and r.get("run_id") != run_id:
+            continue
+        calls += 1
+        c = r.get("cost_usd")
+        if c is None:
+            measured = False
+        else:
+            total += float(c)
+    return {"product": product, "stage": stage_name, "run_id": run_id, "model_calls": calls,
+            "cost_usd": (round(total, 8) if measured else None),
+            "cost_note": (None if measured else "not measured")}
+
+
+def export_to_repo(*, force: bool = False) -> dict:
+    """Copy sandbox workdir artifacts into repo-side folders.
+    This makes evidence available for RESULTS/RELEASES generation.
+    No-op unless running in sandbox (SIMHOURS_WORKDIR set) or force=True (explicit command)."""
+    if not force and not os.environ.get("SIMHOURS_WORKDIR", "").strip():
+        return {"skipped": "not_sandbox", "ledger": 0, "deliveries": 0, "git_log": False}
     repo = _repo_root()
     src_root = config.workdir()
-    copied = {"ledger": 0, "deliveries": 0, "git_log": False}
+    copied = {"ledger": 0, "deliveries": 0, "git_log": False, "source": src_root, "dest": repo}
     # ledger
     src_ledger = os.path.join(src_root, "ledger", "ledger.jsonl")
     dst_ledger = os.path.join(repo, "ledger", "ledger.jsonl")
-    if os.path.exists(src_ledger):
+    if os.path.exists(src_ledger) and os.path.abspath(src_ledger) != os.path.abspath(dst_ledger):
         os.makedirs(os.path.dirname(dst_ledger), exist_ok=True)
         rows = []
         if os.path.exists(dst_ledger):
-            rows = open(dst_ledger, encoding="utf-8").read().splitlines()
-        new = open(src_ledger, encoding="utf-8").read().splitlines()
+            with open(dst_ledger, encoding="utf-8") as f:
+                rows = f.read().splitlines()
+        with open(src_ledger, encoding="utf-8") as f:
+            new = f.read().splitlines()
         # append only unseen lines
         seen = set(rows)
         with open(dst_ledger, "a", encoding="utf-8") as f:
@@ -109,7 +149,7 @@ def export_to_repo() -> dict:
     # deliveries
     src_del = os.path.join(src_root, "deliveries")
     dst_del = os.path.join(repo, "deliveries")
-    if os.path.isdir(src_del):
+    if os.path.isdir(src_del) and os.path.abspath(src_del) != os.path.abspath(dst_del):
         os.makedirs(dst_del, exist_ok=True)
         for name in os.listdir(src_del):
             s = os.path.join(src_del, name)
@@ -118,7 +158,7 @@ def export_to_repo() -> dict:
                 import shutil
                 shutil.copy2(s, d)
                 copied["deliveries"] += 1
-    # git log snapshot
+    # git log snapshot (only when exporting)
     try:
         import subprocess
         out = subprocess.check_output(["git", "log", "--pretty=format:%H %ct %s"], cwd=repo, text=True, timeout=10)

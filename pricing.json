@@ -1,25 +1,36 @@
 {
-  "source_note": "Prices per million tokens (USD). Only models listed here may produce numeric cost_usd. Unlisted models => cost_usd null / not measured. Verify against provider pricing before real runs.",
+  "retrieved_at": "2026-12-17",
+  "official_price_url": "https://platform.claude.com/docs/en/about-claude/pricing#model-pricing",
+  "source_note": "Base input/output token rates only, copied from the provider's official pricing page above. No guessed rates. Any model not listed here has cost_usd=null / not measured.",
   "models": {
     "claude-haiku-4-5": {
       "input_per_million_usd": 1.0,
       "output_per_million_usd": 5.0,
-      "source": "Anthropic pricing page (configure/verify before real runs)"
+      "source_url": "https://platform.claude.com/docs/en/about-claude/pricing#model-pricing",
+      "retrieved_at": "2026-12-17"
     },
     "claude-sonnet-4-5": {
       "input_per_million_usd": 3.0,
       "output_per_million_usd": 15.0,
-      "source": "Anthropic pricing page (configure/verify before real runs)"
+      "source_url": "https://platform.claude.com/docs/en/about-claude/pricing#model-pricing",
+      "retrieved_at": "2026-12-17"
     },
     "claude-sonnet-4-6": {
       "input_per_million_usd": 3.0,
       "output_per_million_usd": 15.0,
-      "source": "Anthropic pricing page (configure/verify before real runs)"
+      "source_url": "https://platform.claude.com/docs/en/about-claude/pricing#model-pricing",
+      "retrieved_at": "2026-12-17"
     },
     "claude-opus-4-5": {
       "input_per_million_usd": 5.0,
       "output_per_million_usd": 25.0,
-      "source": "Anthropic pricing page (configure/verify before real runs)"
+      "source_url": "https://platform.claude.com/docs/en/about-claude/pricing#model-pricing",
+      "retrieved_at": "2026-12-17"
     }
-  }
+  },
+  "gaps": [
+    "claude-sonnet-4-5 is listed as retired on the official page; rate included only as published base rate. Verify model availability in the sandbox before real runs.",
+    "Cache-write, cache-hit, batch, fast-mode, long-context and data-residency rates are not modeled; cost_usd covers base input/output only.",
+    "If the sandbox resolves a model not listed here, cost_usd is null and recorded as not measured."
+  ]
 }
