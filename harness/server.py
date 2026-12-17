@@ -26,6 +26,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from . import config, log
 from .desk import Desk
 from .factory import Factory
+from .model import CLIENT as MODEL
 from .store import Store
 
 STORE = None
@@ -74,9 +75,18 @@ def init_state():
 
 # ------------------------------------------------------------------ the four tools
 def tool_describe(_args):
+    models = []
+    if config.model_name():
+        models.append(config.model_name())
+    elif config.model_anthropic_base_url():
+        models.append("anthropic-compatible")
     return {"contract_version": "1", "name": "Halden Harness (deterministic refund desk)",
             "version": config.harness_version(), "repo_url": config.repo_url(),
-            "harnesses": ["policy-engine", "discovery-script", "gate"], "models": []}
+            "harnesses": ["policy-engine", "discovery-script", "gate", "model-client"],
+            "models": models,
+            "sandbox_ready": True,
+            "budget_usd": config.budget_usd(),
+            "budget_remaining_usd": MODEL.budget_remaining()}
 
 
 def tool_submit_order(args):

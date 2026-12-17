@@ -5,8 +5,19 @@ config.py - settings, read from environment variables each time they are used
 import os
 
 
+def workdir() -> str:
+    # Sandbox sets SIMHOURS_WORKDIR; all working files must live under it.
+    return os.environ.get("SIMHOURS_WORKDIR", "").strip() or os.getcwd()
+
+
 def data_dir() -> str:
-    return os.environ.get("DATA_DIR", "data")
+    explicit = os.environ.get("DATA_DIR", "").strip()
+    if explicit:
+        return explicit
+    # When running in sandbox, keep state under the sandbox workdir.
+    if os.environ.get("SIMHOURS_WORKDIR", "").strip():
+        return os.path.join(workdir(), "data")
+    return "data"
 
 
 def port() -> int:
@@ -37,6 +48,45 @@ def secret() -> str:
             return f.read().strip()
     except OSError:
         return ""
+
+
+def model_openai_base_url() -> str:
+    return os.environ.get("SIMHOURS_MODEL_OPENAI_BASE_URL", "").strip().rstrip("/")
+
+
+def model_anthropic_base_url() -> str:
+    return os.environ.get("SIMHOURS_MODEL_ANTHROPIC_BASE_URL", "").strip().rstrip("/")
+
+
+def model_api_key() -> str:
+    # Never write this to disk or logs.
+    return os.environ.get("SIMHOURS_MODEL_API_KEY", "").strip()
+
+
+def model_name() -> str:
+    # Optional override; sandbox may provide its own model routing.
+    return os.environ.get("SIMHOURS_MODEL", os.environ.get("SIMHOURS_MODEL_NAME", "")).strip()
+
+
+def budget_usd() -> float | None:
+    raw = os.environ.get("SIMHOURS_BUDGET_USD", "").strip()
+    if not raw:
+        return None
+    try:
+        return float(raw)
+    except ValueError:
+        return None
+
+
+def git_remote() -> str:
+    return os.environ.get("SIMHOURS_GIT_REMOTE", "").strip()
+
+
+def simhours_env_present() -> bool:
+    return any(os.environ.get(k, "").strip() for k in (
+        "SIMHOURS_MODEL_OPENAI_BASE_URL", "SIMHOURS_MODEL_ANTHROPIC_BASE_URL",
+        "SIMHOURS_MODEL_API_KEY", "SIMHOURS_BUDGET_USD", "SIMHOURS_GIT_REMOTE",
+        "SIMHOURS_WORKDIR"))
 
 
 def allow_unsigned() -> bool:
