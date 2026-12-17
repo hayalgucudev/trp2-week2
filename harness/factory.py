@@ -159,6 +159,13 @@ def product_id_for(run_id: str, order_id: str) -> str:
     return "halden-" + hashlib.sha1(base.encode()).hexdigest()[:8]
 
 
+def _release_status(pushed_and_verified):
+    """ok when no remote is configured, or when the commit was verified on the remote; failed otherwise."""
+    if not config.git_remote():
+        return "ok"
+    return "ok" if pushed_and_verified else "failed"
+
+
 class Factory:
     def __init__(self, store):
         self.store = store
@@ -270,16 +277,16 @@ class Factory:
                 # Product repo creation is NON-FATAL and HONEST:
                 # errors record build status='failed' with exception text, keep order live, and log a known gap.
                 try:
-                    repo_path, repo_commit = self._build_product_repo(
+                    repo_path, repo_commit, pushed_and_verified = self._build_product_repo(
                         order_key=order_key, order_id=order_id, pid=pid, run_id=run_id,
                         mold=mold, pol=pol, issue_title="Build refund desk from mold",
                         summary="initial product build from mold",
                     )
                     stage.record(product=pid, stage="build", run_id=run_id, model="none",
                                  tokens_in=0, tokens_out=0, cost_usd=None,
-                                 started_at=t0, ended_at=time.time(), status="ok",
+                                 started_at=t0, ended_at=time.time(), status=_release_status(pushed_and_verified),
                                  input_obj={"mold": pid, "repo_path": repo_path},
-                                 output_obj={"repo_path": repo_path, "commit": repo_commit}, commit=repo_commit)
+                                 output_obj={"repo_path": repo_path, "commit": repo_commit, "pushed": bool(config.git_remote()) and bool(pushed_and_verified)}, commit=repo_commit)
                 except Exception as build_err:
                     err_txt = f"{type(build_err).__name__}: {build_err}"[:400]
                     log.capture("build_failed", product=pid, run_id=run_id, error=err_txt)
@@ -622,7 +629,7 @@ class Factory:
                 existing.append(int(m.group(1)))
         num = (max(existing) + 1) if existing else 1
         remote = config.git_remote()
-        remote_line = f"Remote: {remote}" if remote else "Remote: local-only"
+        remote_line = "Remote: configured" if remote else "Remote: local-only"
         content = "\n".join([
             f"# Issue #{num}: {title}",
             "",
@@ -640,6 +647,51 @@ class Factory:
             "issue": num, "product": pid, "run_id": run_id, "title": title, "status": "open",
         })
         return num
+
+    def _redact(self, text, remote):
+        t = str(text)
+        if remote:
+            t = t.replace(remote, "[remote]")
+        t = re.sub(r"whsec_\S+", "[redacted]", t)
+        t = re.sub(r"[A-Za-z][A-Za-z0-9+.-]*://\S+", "[redacted]", t)
+        return t
+
+    def _push_to_remote(self, repo_path: str, commit_sha: str, run_id) -> bool:
+        """Push the product repo to SIMHOURS_GIT_REMOTE and verify with git ls-remote.
+        True only if pushed and the commit is listed on the remote. The remote URL is never logged."""
+        remote = config.git_remote()
+        if not remote:
+            return False
+        try:
+            remotes = subprocess.check_output(
+                ["git", "-C", repo_path, "remote"], stderr=subprocess.DEVNULL, text=True).split()
+            verb = "set-url" if "origin" in remotes else "add"
+            subprocess.check_output(
+                ["git", "-C", repo_path, "remote", verb, "origin", remote], stderr=subprocess.DEVNULL)
+            last = None
+            for _attempt in range(2):  # one retry for a transient failure
+                try:
+                    subprocess.check_output(
+                        ["git", "-C", repo_path, "push", "-q", "origin", "HEAD:refs/heads/main"],
+                        stderr=subprocess.DEVNULL, timeout=60)
+                    last = None
+                    break
+                except Exception as e:
+                    last = e
+            if last is not None:
+                raise last
+            out = subprocess.check_output(
+                ["git", "-C", repo_path, "ls-remote", "origin", "refs/heads/main"],
+                stderr=subprocess.DEVNULL, text=True, timeout=60)
+            if commit_sha in out:
+                return True
+            log.capture("git_remote_verification_failed", product="", run_id=run_id,
+                        error=f"commit {commit_sha} not found on remote main")
+            return False
+        except Exception as e:
+            log.capture("git_remote_push_failed", product="", run_id=run_id,
+                        error=self._redact(f"{type(e).__name__}: {e}", remote)[:400])
+            return False
 
     def _write_mold_code(self, repo_path: str, pid: str, mold: dict, pol: Policy) -> None:
         """Write mold artifacts and generated product app code into the product repo."""
@@ -690,7 +742,7 @@ class Factory:
         return subprocess.check_output(["git", "-C", repo_path, "rev-parse", "HEAD"], text=True).strip()
 
     def _build_product_repo(self, *, order_key: str, order_id: str, pid: str, run_id: str,
-                            mold: dict, pol: Policy, issue_title: str, summary: str) -> tuple[str, str]:
+                            mold: dict, pol: Policy, issue_title: str, summary: str) -> tuple[str, str, bool]:
         self._assert_order_exists(order_key, order_id, run_id)
         repo_path = self._ensure_product_repo(pid)
         issue_num = self._open_issue(
@@ -699,7 +751,8 @@ class Factory:
         )
         self._write_mold_code(repo_path, pid, mold, pol)
         commit_sha = self._commit_code(repo_path, issue_num, run_id, summary)
-        return repo_path, commit_sha
+        pushed_and_verified = self._push_to_remote(repo_path, commit_sha, run_id)
+        return repo_path, commit_sha, pushed_and_verified
 
     def _write_conversations(self, pid: str, run_id: str, answers: list[dict]) -> None:
         base = self._artifact_base()
@@ -791,15 +844,15 @@ class Factory:
             self.store.put("molds", pid, mold)
             if _live(product.get("world") or {}):
                 try:
-                    repo_path, repo_commit = self._build_product_repo(
+                    repo_path, repo_commit, pushed_and_verified = self._build_product_repo(
                         order_key=order_key, order_id=order_id, pid=pid, run_id=run_id,
                         mold=mold, pol=new, issue_title=f"Change order {new_version}",
                         summary=f"change order {new_version}",
                     )
                     stage.record(product=pid, stage="build", run_id=run_id, model="none", tokens_in=0, tokens_out=0, cost_usd=None,
-                                 started_at=t0, ended_at=time.time(), status="ok",
+                                 started_at=t0, ended_at=time.time(), status=_release_status(pushed_and_verified),
                                  input_obj={"old": old.to_dict(), "request": args.get("request_text", "")},
-                                 output_obj={"version": new_version, "changes": list(changes.keys()), "unknown": unknown, "repo_path": repo_path, "commit": repo_commit},
+                                 output_obj={"version": new_version, "changes": list(changes.keys()), "unknown": unknown, "repo_path": repo_path, "commit": repo_commit, "pushed": bool(config.git_remote()) and bool(pushed_and_verified)},
                                  commit=repo_commit)
                 except Exception as build_err:
                     err_txt = f"{type(build_err).__name__}: {build_err}"[:400]
