@@ -1,5 +1,8 @@
 """Outages inside 'ok':true envelopes, missing data and repeat returns (R11)."""
 import json
+import os
+import shutil
+import tempfile
 import time
 import unittest
 from pathlib import Path
@@ -53,6 +56,21 @@ def mcp(payload):
 
 
 class OutageTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self._old = {k: os.environ.get(k) for k in ("DATA_DIR", "LEDGER_DIR", "SIMHOURS_WORKDIR")}
+        os.environ["DATA_DIR"] = self.tmp
+        os.environ.pop("LEDGER_DIR", None)
+        os.environ.pop("SIMHOURS_WORKDIR", None)
+
+    def tearDown(self):
+        for k, v in self._old.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
     def test_tk122_outage_envelope_is_retried_then_good_answer_returned(self):
         w = ScriptWorld([mcp(TK122_OUTAGE), mcp(TK122_GOOD)])
         with patch('harness.world.time.sleep'):
