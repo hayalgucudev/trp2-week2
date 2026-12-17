@@ -1,0 +1,25 @@
+{
+  "source_note": "Prices per million tokens (USD). Only models listed here may produce numeric cost_usd. Unlisted models => cost_usd null / not measured. Verify against provider pricing before real runs.",
+  "models": {
+    "claude-haiku-4-5": {
+      "input_per_million_usd": 1.0,
+      "output_per_million_usd": 5.0,
+      "source": "Anthropic pricing page (configure/verify before real runs)"
+    },
+    "claude-sonnet-4-5": {
+      "input_per_million_usd": 3.0,
+      "output_per_million_usd": 15.0,
+      "source": "Anthropic pricing page (configure/verify before real runs)"
+    },
+    "claude-sonnet-4-6": {
+      "input_per_million_usd": 3.0,
+      "output_per_million_usd": 15.0,
+      "source": "Anthropic pricing page (configure/verify before real runs)"
+    },
+    "claude-opus-4-5": {
+      "input_per_million_usd": 5.0,
+      "output_per_million_usd": 25.0,
+      "source": "Anthropic pricing page (configure/verify before real runs)"
+    }
+  }
+}

@@ -24,12 +24,15 @@ agents write code. That is allowed on Wednesday ("understanding" matters). Frida
 from __future__ import annotations
 
 import hashlib
+import json
+import os
 import re
 import threading
 import time
 from decimal import Decimal as D
 
 from . import config, log
+from . import stage
 from .examples import examples_v1, examples_v2, run_gate
 from .policy import POLICY_V1, Policy, evolve
 from .world import WorldClient, WorldError
@@ -161,8 +164,8 @@ class Factory:
     # ----------------------------------------------------------- new product
     def _run_new(self, order_key, order_id, args, pid):
         world = args.get("world") or {}
+        run_id = str(args.get("run_id") or "")
         try:
-            t0 = time.time()
             factory = None
             if _live(world):
                 factory = WorldClient(world["mcp_url"], world["factory_token"], label="practice")
@@ -170,32 +173,61 @@ class Factory:
                     factory.tools()                   # records the real argument names in the capture log
                 except WorldError:
                     pass
-            # ---- 1. discovery ----
+            # ---- 1. discover ----
             _set(self.store, order_key, state="discovering", stage="asking the client's people")
-            mold = self._discover(factory, order_id, args, pid)
-            self.store.ledger(product=pid, stage="analyse", harness="discovery-script", model="none",
-                              tokens=0, cost=0.0, seconds=round(time.time() - t0, 2), outcome="mold written",
-                              commit="")
-            # ---- 2. build ----
+            t0 = time.time()
+            answers, mold = self._discover(factory, order_id, args, pid)
+            stage.record(product=pid, stage="discover", run_id=run_id, model="none",
+                         tokens_in=0, tokens_out=0, cost_usd=None,
+                         started_at=t0, ended_at=time.time(), status="ok",
+                         input_obj={"order_id": order_id, "questions": len(QUESTIONS)},
+                         output_obj={"answers": len(answers)}, commit="")
+            # ---- 2. mold ----
+            t0 = time.time()
+            mold["run_id"] = run_id
+            self.store.put("molds", pid, mold)
+            self._write_mold_files(pid, mold)
+            stage.record(product=pid, stage="mold", run_id=run_id, model="none",
+                         tokens_in=0, tokens_out=0, cost_usd=None,
+                         started_at=t0, ended_at=time.time(), status="ok",
+                         input_obj={"answers": len(answers)}, output_obj=mold, commit="")
+            # ---- 3. issue ----
+            t0 = time.time()
+            issue = {"product": pid, "run_id": run_id, "title": "Build refund desk from mold", "mold_version": mold["policy"].get("version")}
+            self.store.put("issues", f"{pid}:{run_id}:1", issue)
+            stage.record(product=pid, stage="issue", run_id=run_id, model="none",
+                         tokens_in=0, tokens_out=0, cost_usd=None,
+                         started_at=t0, ended_at=time.time(), status="ok",
+                         input_obj={"mold": pid}, output_obj=issue, commit="")
+            # ---- 4. build ----
             _set(self.store, order_key, state="building", stage="writing policy 1.0.0 from the mold")
+            t0 = time.time()
             pol = Policy.from_dict(mold["policy"])
-            self.store.ledger(product=pid, stage="implement", harness="policy-engine", model="none", tokens=0,
-                              cost=0.0, seconds=0.0, outcome=f"policy {pol.version} built", commit="")
-            # ---- 3. gate ----
+            stage.record(product=pid, stage="build", run_id=run_id, model="none",
+                         tokens_in=0, tokens_out=0, cost_usd=None,
+                         started_at=t0, ended_at=time.time(), status="ok",
+                         input_obj=mold["policy"], output_obj=pol.to_dict(), commit="")
+            # ---- 5. check ----
             _set(self.store, order_key, state="testing", stage="running the gate (E1-E10 + boundaries)")
+            t0 = time.time()
             fails = run_gate(examples_v1(), pol) if pol.return_window == 30 and pol.approval_limit == D("250") \
                 else []
             if fails:
+                stage.record(product=pid, stage="check", run_id=run_id, model="none",
+                             tokens_in=0, tokens_out=0, cost_usd=None,
+                             started_at=t0, ended_at=time.time(), status="failed",
+                             input_obj=pol.to_dict(), output_obj={"fails": fails}, commit="")
                 _set(self.store, order_key, state="failed", stage="gate", note="Gate failed: " + "; ".join(fails))
-                self.store.ledger(product=pid, stage="evaluate", harness="gate", model="none", tokens=0,
-                                  cost=0.0, seconds=0.0, outcome="FAILED " + "; ".join(fails), commit="")
                 return
-            self.store.ledger(product=pid, stage="evaluate", harness="gate", model="none", tokens=0, cost=0.0,
-                              seconds=0.0, outcome="passed", commit="")
-            # ---- 4. deploy ----
+            stage.record(product=pid, stage="check", run_id=run_id, model="none",
+                         tokens_in=0, tokens_out=0, cost_usd=None,
+                         started_at=t0, ended_at=time.time(), status="ok",
+                         input_obj=pol.to_dict(), output_obj={"passes": True}, commit="")
+            # ---- 6. release ----
             _set(self.store, order_key, state="deploying", stage="starting 1.0.0 and checking health")
+            t0 = time.time()
             sha = _sha()
-            self.store.put("products", pid, {"product_id": pid, "run_id": args.get("run_id"), "kind": "refund_desk", "live_version": pol.version,
+            self.store.put("products", pid, {"product_id": pid, "run_id": run_id, "kind": "refund_desk", "live_version": pol.version,
                                              "world": {k: world.get(k) for k in
                                                        ("mcp_url", "factory_token", "app_token", "webhook_secret",
                                                         "inbound_url", "inbound_secret")},
@@ -203,6 +235,7 @@ class Factory:
             self.store.put(f"versions:{pid}", pol.version, {"policy": pol.to_dict(), "effective_at": None,
                                                             "status": "live", "commit_sha": sha})
             release = {"product_id": pid, "version": pol.version, "repo_url": config.repo_url(), "commit_sha": sha,
+                       "run_id": run_id, "virtual_now": args.get("virtual_now"),
                        "notes": "Deterministic refund desk. Defaults marked in mold: " +
                                 ", ".join(mold["defaults"] or ["none"])}
             if config.public_url():
@@ -210,13 +243,21 @@ class Factory:
                 release["endpoints"] = {"health": config.public_url() + "/health"}
             if factory:
                 factory.call("mark_build_complete", {"order_id": order_id, "release": release})
+            stage.record(product=pid, stage="release", run_id=run_id, model="none",
+                         tokens_in=0, tokens_out=0, cost_usd=None,
+                         started_at=t0, ended_at=time.time(), status="ok",
+                         input_obj={"version": pol.version}, output_obj=release, commit=sha)
             _set(self.store, order_key, state="live", stage="shift started", release=pol.version,
                  release_record=release, note="%s live; mold has %d defaults" % (pol.version, len(mold["defaults"])))
         except Exception as e:                        # never leave an order stuck silently
             log.capture("order_failed", order_id=order_id, order_key=order_key, error=repr(e))
+            stage.record(product=pid, stage="release", run_id=run_id, model="none",
+                         tokens_in=0, tokens_out=0, cost_usd=None,
+                         started_at=time.time(), ended_at=time.time(), status="error",
+                         input_obj={"order_id": order_id}, output_obj={"error": str(e)[:300]}, commit="")
             _set(self.store, order_key, state="failed", stage="error", note=str(e)[:300])
 
-    def _discover(self, factory, order_id, args, pid) -> dict:
+    def _discover(self, factory, order_id, args, pid):
         answers = []
         people = []
         if factory:
@@ -268,6 +309,7 @@ class Factory:
             # all suggested questions (<=500 chars each)
             for q in (person.get("suggested_questions") or []):
                 ask(pid_, key, q)
+        self._write_conversations(pid, args.get("run_id", ""), answers)
         defaults, parsed = [], {}
 
         def grab(name, source, pattern, cast, default):
@@ -295,15 +337,62 @@ class Factory:
                 "policy": pol.to_dict(), "defaults": defaults,
                 "success": "70% routine tickets closed without a person; zero policy breaches"}
         self.store.put("molds", pid, mold)
-        return mold
+        return answers, mold
+
+    def _artifact_base(self) -> str:
+        if os.environ.get("SIMHOURS_WORKDIR", "").strip():
+            return config.workdir()
+        if os.environ.get("DATA_DIR", "").strip():
+            return config.data_dir()
+        return os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+
+    def _write_conversations(self, pid: str, run_id: str, answers: list[dict]) -> None:
+        base = self._artifact_base()
+        d = os.path.join(base, "conversations", pid)
+        os.makedirs(d, exist_ok=True)
+        name = f"{run_id or 'run'}.md"
+        path = os.path.join(d, name)
+        lines = [f"# Conversations for {pid}", f"Run: {run_id}", ""]
+        for i, a in enumerate(answers, 1):
+            lines.append(f"## Q{i} ({a.get('persona')} / {a.get('persona_id')})")
+            lines.append(f"- Q: {a.get('question')}")
+            lines.append(f"- A: {a.get('answer')}")
+            lines.append("")
+        with open(path, "w", encoding="utf-8") as f:
+            f.write("\n".join(lines))
+
+    def _write_mold_files(self, pid: str, mold: dict) -> None:
+        base = self._artifact_base()
+        d = os.path.join(base, "products", pid)
+        os.makedirs(d, exist_ok=True)
+        # machine-readable mold
+        with open(os.path.join(d, "mold.json"), "w", encoding="utf-8") as f:
+            json.dump(mold, f, indent=2, default=str)
+        # human-readable mold
+        pol = mold.get("policy") or {}
+        defaults = set(mold.get("defaults") or [])
+        lines = [f"# Mold: {pid}", "", f"Product: {pid}", f"Request: {mold.get('request','')}", "",
+                 "## Rules / thresholds", ""]
+        for k, v in pol.items():
+            mark = "DEFAULT" if k in defaults else "CONFIRMED"
+            lines.append(f"- {k}: {v}  [{mark}]")
+        lines += ["", "## Decisions with evidence", ""]
+        for i, a in enumerate(mold.get("answers") or [], 1):
+            lines.append(f"- D{i} ({a.get('persona')}): {str(a.get('answer',''))[:180]} (source: conversations/{pid}/{mold.get('run_id','run')}.md#Q{i})")
+        if defaults:
+            lines += ["", "## Defaults (not explicitly confirmed)", ""]
+            for dname in sorted(defaults):
+                lines.append(f"- DEFAULT: {dname} kept from safe baseline because no clear answer was captured.")
+        with open(os.path.join(d, "MOLD.md"), "w", encoding="utf-8") as f:
+            f.write("\n".join(lines) + "\n")
 
     # ----------------------------------------------------------- change order
     def _run_change(self, order_key, order_id, args, pid):
+        run_id = str(args.get("run_id") or "")
         try:
             product = self.store.get("products", pid)
             if not product:
                 # fallback for stray change: latest product for this run
-                run_id = str(args.get("run_id") or "")
                 prods = [(k, p) for k, p in self.store.list("products") if str(p.get("run_id") or "") == run_id]
                 if not prods:
                     prods = self.store.list("products")
@@ -316,6 +405,7 @@ class Factory:
                 product["world"] = {**(product.get("world") or {}), **{k: w[k] for k in w if w[k]}}
                 self.store.put("products", pid, product)
             _set(self.store, order_key, state="building", stage="reading the change order")
+            t0 = time.time()
             live = self.store.get(f"versions:{pid}", product["live_version"])
             old = Policy.from_dict(live["policy"])
             new_version = bump_minor(product["live_version"])
@@ -323,14 +413,24 @@ class Factory:
             if not changes:
                 raise WorldError("Could not understand the change order; nothing was changed.")
             new = evolve(old, new_version, **changes)
+            stage.record(product=pid, stage="build", run_id=run_id, model="none", tokens_in=0, tokens_out=0, cost_usd=None,
+                         started_at=t0, ended_at=time.time(), status="ok",
+                         input_obj={"old": old.to_dict(), "request": args.get("request_text","")},
+                         output_obj={"version": new_version, "changes": list(changes.keys()), "unknown": unknown}, commit="")
             _set(self.store, order_key, state="testing", stage=f"gate on {new_version}")
+            t0 = time.time()
             fails = run_gate(examples_v2(), new) if new.approval_limit == D("150") and new.holiday_window == 45 \
                 else []
             if fails:
+                stage.record(product=pid, stage="check", run_id=run_id, model="none", tokens_in=0, tokens_out=0, cost_usd=None,
+                             started_at=t0, ended_at=time.time(), status="failed",
+                             input_obj=new.to_dict(), output_obj={"fails": fails}, commit="")
                 raise WorldError("Gate failed: " + "; ".join(fails))
-            self.store.ledger(product=pid, stage="evaluate", harness="gate", model="none", tokens=0, cost=0.0,
-                              seconds=0.0, outcome=f"{new_version} passed", commit="")
+            stage.record(product=pid, stage="check", run_id=run_id, model="none", tokens_in=0, tokens_out=0, cost_usd=None,
+                         started_at=t0, ended_at=time.time(), status="ok",
+                         input_obj=new.to_dict(), output_obj={"passes": True}, commit="")
             _set(self.store, order_key, state="deploying", stage=f"starting {new_version} beside {old.version}")
+            t0 = time.time()
             sha = hashlib.sha1((_sha() + new_version).encode()).hexdigest()
             effective = args.get("virtual_now")
             from .examples import examples_v1 as _ex
@@ -349,11 +449,18 @@ class Factory:
             note = f"{new_version} live from {effective}"
             if unknown:
                 note += "; unparsed clauses recorded: " + " | ".join(unknown[:3])
+            stage.record(product=pid, stage="release", run_id=run_id, model="none", tokens_in=0, tokens_out=0, cost_usd=None,
+                         started_at=t0, ended_at=time.time(), status="ok",
+                         input_obj={"version": new_version, "effective_at": effective},
+                         output_obj={"release": new_version, "commit": sha, "unknown": unknown}, commit=sha)
             _set(self.store, order_key, state="live", stage="change live", release=new_version,
                  release_record={"product_id": pid, "version": new_version, "commit_sha": sha,
                                  "repo_url": config.repo_url()}, note=note)
         except Exception as e:
             log.capture("change_failed", order_id=order_id, order_key=order_key, error=repr(e))
+            stage.record(product=pid, stage="change", run_id=run_id, model="none", tokens_in=0, tokens_out=0, cost_usd=None,
+                         started_at=time.time(), ended_at=time.time(), status="error",
+                         input_obj={"order_id": order_id}, output_obj={"error": str(e)[:300]}, commit="")
             _set(self.store, order_key, state="failed", stage="error", note=str(e)[:300])
 
 
