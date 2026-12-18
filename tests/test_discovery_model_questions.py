@@ -99,6 +99,58 @@ class DiscoveryModelQuestionsTests(unittest.TestCase):
         finally:
             srv.shutdown(); srv.server_close()
 
+    def test_slow_model_does_not_steal_more_than_two_bank_slots_per_person(self):
+        import time
+        class SlowHandler(_Handler):
+            def do_POST(self):
+                time.sleep(0.2)
+                n = int(self.headers.get('Content-Length', '0'))
+                self.__class__.seen.append(self.rfile.read(n).decode('utf-8') if n else '')
+                resp = {"choices": [{"message": {"content": json.dumps([
+                    "What is the store credit expiry in days?",
+                    "What is the price match window in days?"])}}]}
+                data = json.dumps(resp).encode('utf-8')
+                self.send_response(200)
+                self.send_header('Content-Type', 'application/json')
+                self.send_header('Content-Length', str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+        srv = HTTPServer(('127.0.0.1', 0), SlowHandler)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            os.environ['HARNESS_MODEL_BASE_URL'] = f"http://127.0.0.1:{srv.server_port}"
+            os.environ['HARNESS_MODEL_FORMAT'] = 'openai'
+            enabled, _ = self._run(enabled_cfg())
+        finally:
+            srv.shutdown(); srv.server_close()
+        os.environ.pop('HARNESS_MODEL_BASE_URL', None)
+        baseline, _ = self._run({"enabled": False, "provider": "openai", "model": "", "max_tokens": 400, "timeout_s": 5})
+        b_bank = len([a for a in baseline if a.get('question_source') == 'bank'])
+        e_bank = len([a for a in enabled if a.get('question_source') == 'bank'])
+        self.assertGreaterEqual(e_bank, b_bank - 2)
+
+    def test_fenced_model_output_parsed(self):
+        srv = start_server({"choices": [{"message": {"content":
+            "Here you go:\n```json\n[\"What is the refund cap in dollars?\"]\n```\nThanks."}}]})
+        try:
+            os.environ['HARNESS_MODEL_BASE_URL'] = f"http://127.0.0.1:{srv.server_port}"
+            os.environ['HARNESS_MODEL_FORMAT'] = 'openai'
+            answers, _ = self._run(enabled_cfg())
+            model_qs = [a for a in answers if a.get('question_source') == 'model']
+            self.assertTrue(any('refund cap' in a['question'].lower() for a in model_qs))
+        finally:
+            srv.shutdown(); srv.server_close()
+
+    def test_garbage_model_output_returns_empty(self):
+        srv = start_server({"choices": [{"message": {"content": "this is not json and has [ broken"}}]})
+        try:
+            os.environ['HARNESS_MODEL_BASE_URL'] = f"http://127.0.0.1:{srv.server_port}"
+            os.environ['HARNESS_MODEL_FORMAT'] = 'openai'
+            answers, _ = self._run(enabled_cfg())
+            self.assertFalse([a for a in answers if a.get('question_source') == 'model'])
+        finally:
+            srv.shutdown(); srv.server_close()
+
     def test_duplicates_and_broad_questions_dropped(self):
         srv = start_server({"choices": [{"message": {"content": json.dumps([
             "What is the exact approval limit in dollars for a refund or credit? Give a dollar amount.",

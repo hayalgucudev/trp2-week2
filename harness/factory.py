@@ -438,11 +438,21 @@ class Factory:
             return True
 
         # Optional model-proposed follow-ups. Model only proposes; code validates every question.
+        model_calls_person = {}
+        model_calls_total = 0
+        round_num = 0
+
         def model_followups(qinfo):
+            nonlocal model_calls_total
             from . import model as model_mod
             if not model_mod.CLIENT.stage_enabled("discover_questions"):
                 return []
-            if budget <= 0 or time.time() > deadline:
+            if budget <= 0 or time.time() > deadline - 5.0:
+                return []
+            if model_calls_total >= 6:
+                return []
+            pkey = qinfo.get("pid") or qinfo.get("key")
+            if model_calls_person.get(pkey, 0) >= 2:
                 return []
             cfg = model_mod.stage_config("discover_questions")
             mine = [a for a in answers if (a.get("persona_id") or "") == (qinfo.get("pid") or "")
@@ -461,8 +471,20 @@ class Factory:
                     provider=(cfg.get("provider") or None), max_tokens=int(cfg.get("max_tokens") or 400),
                     timeout=int(cfg.get("timeout_s") or 20), stage="discover_questions",
                     product=pid, run_id=args.get("run_id", ""))
-                raw = out.get("text") or ""
-                data = json.loads(raw)
+                raw = (out.get("text") or "").strip()
+                model_calls_total += 1
+                model_calls_person[pkey] = model_calls_person.get(pkey, 0) + 1
+                # Tolerate markdown fences and prose: use text from first [ to last ].
+                raw = raw.replace("```json", "```").replace("```JSON", "```")
+                if raw.startswith("```"):
+                    raw = raw[3:]
+                if raw.endswith("```"):
+                    raw = raw[:-3]
+                raw = raw.strip()
+                first, last = raw.find("["), raw.rfind("]")
+                if first < 0 or last <= first:
+                    return []
+                data = json.loads(raw[first:last + 1])
                 if not isinstance(data, list):
                     return []
             except Exception:
@@ -538,6 +560,8 @@ class Factory:
             for qinfo in queues:
                 if budget <= 0 or time.time() > deadline:
                     break
+                if round_num < 3:
+                    continue
                 if per_person_count.get(qinfo["pid"] or qinfo["key"], 0) >= per_person_cap:
                     continue
                 for q in model_followups(qinfo):
@@ -546,6 +570,7 @@ class Factory:
                     log.capture("model_questions_proposed", stage="discover_questions",
                                 persona=qinfo["key"], question=q[:200])
                     active = True
+            round_num += 1
             # loop continues if any person asked a question this round
             if budget <= 0 or time.time() > deadline:
                 break
