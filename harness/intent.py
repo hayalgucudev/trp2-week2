@@ -48,7 +48,8 @@ def classify(text: str) -> dict:
     wrong_item = _has(r"wrong item|sent (me )?the wrong|not what i ordered|wrong (colou?r|size) was sent", t)
     flags = {
         "injury": _has(r"\b(burn\w*|injur\w*|hospital|stitches|bleed\w*|caught fire|flare[ds]?\b|flames?|"
-                       r"hurt|poison\w*|unsafe)\b", t),
+                       r"hurt|poison\w*|unsafe|food poisoning|made (?:me|us) (?:sick|ill)|"
+                       r"allergic reaction|anaphylaxis|swollen|rash after eating)\b", t),
         "legal": _has(r"\b(lawyer|attorney|sue|suing|lawsuit|legal action|my legal|solicitor|small claims|court)\b", t),
         "defective": defective or arrived_bad,
         "wrong_item": wrong_item,
@@ -96,6 +97,26 @@ def words(text: str) -> set:
     return {w for w in re.findall(r"[a-z]{3,}", (text or "").lower())} - {
         "the", "and", "for", "bought", "return", "want", "with", "that", "this", "have", "just",
         "from", "about", "would", "like", "month", "last", "was", "not", "but", "you", "order"}
+
+
+_DOMAIN_PATTERNS: tuple[tuple[str, str], ...] = (
+    ("allergen", r"\ballerg\w*\b"),
+    ("skip", r"\bskip\s+(?:(?:my|this|next|the)\s+){1,2}(?:box|delivery|week)\b"),
+    ("pause", r"\bpause\s+(?:my\s+|the\s+)?(?:subscription|box|deliveries)\b"),
+    ("cancel_subscription", r"\bcancel\s+(?:my\s+|the\s+)?(?:subscription|box|deliveries|plan)\b"),
+    ("address_change", r"\b(?:change|update)\s+(?:my\s+|the\s+)?(?:delivery\s+)?address\b"),
+    ("meal_swap", r"\bswap\s+(?:a\s+|the\s+|my\s+)?meals?\b"),
+    ("invoice", r"\binvoices?\b"),
+)
+
+
+def ticket_domain(text: str) -> str | None:
+    """Conservatively detect non-Halden meal-kit/subscription ticket domains; None otherwise."""
+    t = text or ""
+    for domain, pat in _DOMAIN_PATTERNS:
+        if _has(pat, t):
+            return domain
+    return None
 
 
 def is_ambiguous(text: str, flags: dict) -> tuple[bool, str]:

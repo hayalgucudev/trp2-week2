@@ -92,6 +92,157 @@ class MoldDiscoveryTests(unittest.TestCase):
         finally:
             self._restore(old, td, s)
 
+    def test_world_tools_inventory_grouped_and_unmapped_marked(self):
+        from harness.store import Store
+        from harness.factory import Factory
+        td = tempfile.mkdtemp()
+        old = {k: os.environ.get(k) for k in ["DATA_DIR", "SIMHOURS_WORKDIR", "LEDGER_DIR"]}
+        os.environ["DATA_DIR"] = td
+        os.environ.pop("SIMHOURS_WORKDIR", None)
+        os.environ.pop("LEDGER_DIR", None)
+        s = Store(os.path.join(td, "state.db"))
+        f = Factory(s)
+
+        class FC:
+            def tools(self):
+                return {
+                    "helpdesk_get_ticket": {},
+                    "orders_lookup": {},
+                    "subscription_skip": {},
+                    "payments_refund": {},
+                    "teamchat_request_approval": {},
+                    "policy_read": {},
+                    "kitchen_packing_report": {},
+                    "custom_weather_ping": {},
+                }
+
+            def call(self, name, args=None, deadline=None):
+                if name == "view":
+                    return {"people": [{"id": "p1", "role": "customer care lead", "display_name": "Roisin", "suggested_questions": []}]}
+                if name == "policy_list":
+                    return {"pages": []}
+                if name == "policy_read":
+                    return {"text": ""}
+                if name == "ask_person":
+                    return {"answer": "Yes."}
+                raise RuntimeError(name)
+
+        _, mold = f._discover(FC(), "L-1", {"run_id": "R1", "request_text": "build"}, "larkspur-tools")
+        try:
+            wt = mold.get("world_tools") or {}
+            for p in ("helpdesk_", "orders_", "subscription_", "payments_", "teamchat_", "policy_", "kitchen_", "other"):
+                self.assertIn(p, wt)
+            self.assertEqual([e["name"] for e in wt["helpdesk_"]], ["helpdesk_get_ticket"])
+            self.assertEqual(wt["helpdesk_"][0]["status"], "mapped")
+            self.assertEqual(wt["subscription_"], [{"name": "subscription_skip", "role": "unmapped", "status": "unmapped"}])
+            self.assertEqual(wt["kitchen_"], [{"name": "kitchen_packing_report", "role": "unmapped", "status": "unmapped"}])
+            self.assertEqual(wt["orders_"], [{"name": "orders_lookup", "role": "unmapped", "status": "unmapped"}])
+            self.assertEqual(wt["policy_"], [{"name": "policy_read", "role": "unmapped", "status": "unmapped"}])
+            self.assertEqual(wt["other"], [{"name": "custom_weather_ping", "role": "unmapped", "status": "unmapped"}])
+
+            tools_dec = next(d for d in mold["decisions"] if d["field"] == "tools")
+            self.assertNotIn("subscription_skip", tools_dec.get("quote", ""))
+            self.assertNotIn("kitchen_packing_report", tools_dec.get("quote", ""))
+
+            f._write_mold_files("larkspur-tools", mold)
+            with open(os.path.join(td, "products", "larkspur-tools", "MOLD.md"), encoding="utf-8") as mf:
+                md = mf.read()
+            self.assertIn("## World tools inventory", md)
+            self.assertIn("`subscription_skip` -> unmapped (not used)", md)
+            self.assertIn("`kitchen_packing_report` -> unmapped (not used)", md)
+        finally:
+            self._restore(old, td, s)
+
+    def test_larkspur_signature_confirmed_and_neutral_default(self):
+        from unittest.mock import patch
+        from harness import desk as desk_mod
+        from harness.desk import Desk
+        from harness.factory import Factory
+        from harness.policy import Policy
+        from harness.store import Store
+
+        def run_case(sig_answer: str | None, pid: str):
+            td = tempfile.mkdtemp()
+            old = {k: os.environ.get(k) for k in ["DATA_DIR", "SIMHOURS_WORKDIR", "LEDGER_DIR"]}
+            os.environ["DATA_DIR"] = td
+            os.environ.pop("SIMHOURS_WORKDIR", None)
+            os.environ.pop("LEDGER_DIR", None)
+            s = Store(os.path.join(td, "state.db"))
+            f = Factory(s)
+
+            class _FC:
+                def tools(self): return {}
+
+                def call(self, name, args=None, deadline=None):
+                    args = args or {}
+                    if name == "view":
+                        return {"people": [{"id": "roisin", "role": "customer care lead", "display_name": "Roisin", "suggested_questions": []}]}
+                    if name == "policy_list":
+                        return {"pages": []}
+                    if name == "policy_read":
+                        return {"text": ""}
+                    if name == "ask_person":
+                        q = (args.get("question") or "").lower()
+                        if "signed with" in q:
+                            return {"answer": sig_answer} if sig_answer is not None else {"answer": "No specific preference."}
+                        return {"answer": "Yes."}
+                    raise RuntimeError(name)
+
+            _, mold = f._discover(_FC(), "L-1", {"run_id": "R1", "request_text": "meal-kit desk"}, pid)
+            try:
+                f._write_mold_files(pid, mold)
+                with open(os.path.join(td, "products", pid, "MOLD.md"), encoding="utf-8") as mf:
+                    mold_md = mf.read()
+
+                pol = Policy.from_dict(mold)
+                s.put("products", pid, {
+                    "product_id": pid, "run_id": "R1", "live_version": "1.0.0",
+                    "world": {"mcp_url": "http://127.0.0.1:9/mcp", "app_token": "tok"},
+                    "mold": mold,
+                })
+                s.put(f"versions:{pid}", "1.0.0", {"policy": pol.to_dict(), "effective_at": None, "status": "live"})
+
+                replies = []
+
+                class _DeskW:
+                    def call(self, tool, args=None, deadline=None):
+                        args = args or {}
+                        if tool == "helpdesk_get_ticket":
+                            return {"ticket": {"id": "TK-1", "email": "a@example.com", "order_id": "O-1"},
+                                    "text": "Please skip my next box."}
+                        if tool == "helpdesk_reply":
+                            replies.append(args)
+                            return {"ok": True}
+                        return {"ok": True}
+
+                with patch.object(desk_mod, "WorldClient", return_value=_DeskW()):
+                    Desk(s).deliver({
+                        "product_id": pid, "request_id": "req-1", "kind": "ticket.created",
+                        "virtual_now": "2026-12-14T10:00:00-05:00", "payload": {"ticket_id": "TK-1"},
+                    })
+                return mold, mold_md, replies
+            finally:
+                self._restore(old, td, s)
+
+        mold_c, md_c, rep_c = run_case("Larkspur Pantry Care", "larkspur-confirmed")
+        self.assertEqual(mold_c["policy"]["signature"], "Larkspur Pantry Care")
+        self.assertTrue(any(d["field"] == "signature" and d["source"] == "confirmed" for d in mold_c["decisions"]))
+        self.assertFalse(any(d["field"] == "signature" for d in mold_c["defaults"]))
+        self.assertEqual(len(rep_c), 1)
+        self.assertTrue(rep_c[0]["message"].endswith("\n\nLarkspur Pantry Care"))
+        self.assertNotIn("Halden", rep_c[0]["message"])
+        self.assertNotIn("Halden", md_c)
+
+        mold_d, md_d, rep_d = run_case(None, "larkspur-default")
+        self.assertEqual(mold_d["policy"]["signature"], "Customer Support")
+        self.assertTrue(any(d["field"] == "signature" and d["source"] == "default" for d in mold_d["decisions"]))
+        self.assertTrue(any(d["field"] == "signature" and d["value"] == "Customer Support" for d in mold_d["defaults"]))
+        self.assertIn("DEFAULT: signature", md_d)
+        self.assertEqual(len(rep_d), 1)
+        self.assertTrue(rep_d[0]["message"].endswith("\n\nCustomer Support"))
+        self.assertNotIn("Halden", rep_d[0]["message"])
+        self.assertNotIn("Halden", md_d)
+
 
 if __name__ == "__main__":
     unittest.main()

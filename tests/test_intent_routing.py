@@ -59,6 +59,7 @@ class _FakeTicketWorld:
         self.refunds = []
         self.replacements = []
         self.replies = []
+        self.statuses = []
 
     def call(self, tool, args=None, deadline=None):
         args = args or {}
@@ -84,7 +85,10 @@ class _FakeTicketWorld:
         if tool == "helpdesk_reply":
             self.replies.append(args)
             return {"ok": True}
-        if tool in ("helpdesk_note", "helpdesk_set_status"):
+        if tool == "helpdesk_set_status":
+            self.statuses.append(args)
+            return {"ok": True}
+        if tool == "helpdesk_note":
             return {"ok": True}
         raise RuntimeError(tool)
 
@@ -253,7 +257,7 @@ class IntentRoutingTests(unittest.TestCase):
         try:
             os.environ["HARNESS_MODEL_BASE_URL"] = f"http://127.0.0.1:{srv.server_port}"
             ambig_text = (
-                "Hello, I received the Trail Pack yesterday and after checking the bottom panel "
+                "Hello, I want a refund for the Trail Pack I received yesterday; after checking the bottom panel "
                 "it seems compromised and unusable for our upcoming trip."
             )
             world = _FakeTicketWorld(ambig_text, price_cents=5000)
@@ -298,6 +302,96 @@ class IntentRoutingTests(unittest.TestCase):
             generate_all(Path(self.td))
             results_md = (Path(self.td) / "RESULTS.md").read_text(encoding="utf-8")
             self.assertIn("model calls avoided: **0**", results_md)
+        finally:
+            s.db.close()
+
+    def test_domain_phrases_hand_to_person_with_domain_in_summary(self):
+        from harness import model as model_mod
+        from harness import desk as desk_mod
+        from harness.intent import ticket_domain
+
+        cases = [
+            ("Please skip my next box while I am away.", "skip"),
+            ("Can you pause my subscription until January?", "pause"),
+            ("I want to cancel my subscription immediately.", "cancel_subscription"),
+            ("Please update my delivery address before Monday.", "address_change"),
+            ("Could I swap my meal for Tuesday?", "meal_swap"),
+            ("Does the chili contain any nut allergen?", "allergen"),
+            ("Can you resend our office invoice for November?", "invoice"),
+        ]
+        for idx, (text, domain) in enumerate(cases, 1):
+            self.assertEqual(ticket_domain(text), domain)
+            shutil.rmtree(os.path.join(self.td, "ledger"), ignore_errors=True)
+            world = _FakeTicketWorld(text)
+            s, d = self._setup_desk(world)
+            try:
+                with patch.object(model_mod, "stage_config", side_effect=lambda n: _disabled_cfg()), \
+                     patch.object(desk_mod, "WorldClient", return_value=world):
+                    res = d.deliver({"product_id": "p1", "request_id": f"req-dom-{idx}", "kind": "ticket.created",
+                                     "virtual_now": "2026-12-14T10:00:00-05:00", "payload": {"ticket_id": f"TD-{idx}"}})
+                self.assertEqual(res["status"], "handled")
+                self.assertIn(domain, res["summary"])
+                self.assertIn("unmodeled rule", res["summary"].lower())
+                self.assertEqual(world.statuses[-1]["status"], "with_person")
+                self.assertEqual(world.refunds, [])
+                routing = [r for r in self._ledger_rows() if r.get("kind") == "routing"]
+                self.assertEqual(len(routing), 1)
+                self.assertEqual(routing[0]["reason"], f"domain:{domain}")
+            finally:
+                s.db.close()
+
+    def test_food_poisoning_and_safety_phrases_hand_to_person(self):
+        from harness import model as model_mod
+        from harness import desk as desk_mod
+        from harness.intent import classify
+
+        phrases = [
+            "Your chicken kit gave me food poisoning last night.",
+            "The soup made me sick after dinner.",
+            "The pasta dish made us ill.",
+            "I had an allergic reaction after eating the salad.",
+            "My son went into anaphylaxis from undeclared peanuts.",
+            "My lips are swollen after dinner.",
+            "I broke out in a rash after eating your meal kit.",
+        ]
+        for idx, text in enumerate(phrases, 1):
+            self.assertTrue(classify(text)["injury"], f"injury flag missed for: {text}")
+            world = _FakeTicketWorld(text)
+            s, d = self._setup_desk(world)
+            try:
+                with patch.object(model_mod, "stage_config", side_effect=lambda n: _disabled_cfg()), \
+                     patch.object(desk_mod, "WorldClient", return_value=world):
+                    res = d.deliver({"product_id": "p1", "request_id": f"req-safe-{idx}", "kind": "ticket.created",
+                                     "virtual_now": "2026-12-14T10:00:00-05:00", "payload": {"ticket_id": f"TS-{idx}"}})
+                self.assertEqual(res["status"], "handled")
+                self.assertEqual(world.statuses[-1]["status"], "with_person")
+                self.assertEqual(world.refunds, [])
+            finally:
+                s.db.close()
+
+    def test_halden_ordinary_refund_ticket_unchanged(self):
+        from harness import model as model_mod
+        from harness import desk as desk_mod
+        from harness.intent import ticket_domain
+
+        for halden_txt in (
+            "I want a refund for my Trail Pack from order ORD-100.",
+            "Can I swap sizes on my rain jacket?",
+            "Please exchange my boots for a different size.",
+        ):
+            self.assertIsNone(ticket_domain(halden_txt))
+
+        world = _FakeTicketWorld("I want a refund for my Trail Pack from order ORD-100.", price_cents=5000)
+        s, d = self._setup_desk(world)
+        try:
+            with patch.object(model_mod, "stage_config", side_effect=lambda n: _disabled_cfg()), \
+                 patch.object(desk_mod, "WorldClient", return_value=world):
+                res = d.deliver({"product_id": "p1", "request_id": "req-halden-ok", "kind": "ticket.created",
+                                 "virtual_now": "2026-12-14T10:00:00-05:00", "payload": {"ticket_id": "TH-1"}})
+            self.assertEqual(res["status"], "handled")
+            self.assertEqual(world.statuses[-1]["status"], "solved")
+            self.assertEqual(len(world.refunds), 1)
+            self.assertEqual(world.refunds[0]["amount"], 4200)
         finally:
             s.db.close()
 

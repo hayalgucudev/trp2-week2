@@ -5,7 +5,7 @@ one at a time, capped per person and overall, and keeps every answer as evidence
 """
 from __future__ import annotations
 
-# Role keys match factory.role_key(): ops, finance, support, it.
+# Role keys match factory.role_key(): ops, finance, support, it, care, kitchen, accounts, account_manager.
 # Keep questions short, specific, and single-topic. No broad "list every..." prompts.
 
 BANK: dict[str, list[str]] = {
@@ -60,6 +60,38 @@ BANK: dict[str, list[str]] = {
         "How should duplicate approval events be handled? Give one sentence.",
         "Are there scheduled or non-ticket jobs this system must handle? Answer yes or no.",
         "Should duplicate webhook/request events be ignored after first successful handling? Answer yes or no.",
+    ],
+    "care": [
+        "Which routine ticket types may be closed without handing to a person?",
+        "Must tickets mentioning an allergen or food safety issue always go to a person?",
+        "Must tickets mentioning a legal threat always go to a person?",
+        "How many repeat complaints in a lookback period require handing a ticket to a person?",
+        "How should a customer be notified of the outcome when a ticket is resolved?",
+        "What name should customer replies be signed with?",
+    ],
+    "kitchen": [
+        "What is the packing cutoff day and time in Irish time for skipping or pausing a box?",
+        "What is the packing cutoff day and time in Irish time for cancelling a subscription?",
+        "What is the packing cutoff day and time in Irish time for an address change or meal swap?",
+        "What should happen when a skip, pause, cancel, address change, or swap arrives after cutoff?",
+        "How do customer allergens restrict which meals are eligible for a meal swap?",
+        "What fields must the Monday morning packing report include?",
+        "Who should receive the Monday morning packing report and in which channel?",
+    ],
+    "accounts": [
+        "What is the dollar or euro approval limit above which a refund requires human approval?",
+        "For a missing or spoiled item, should the customer receive a refund or store credit?",
+        "Within how many days of delivery must a missing or spoiled item be reported?",
+        "Is a customer photo required before issuing a refund or credit for a spoiled item?",
+        "How should billing or refund requests on small-office invoices be handled?",
+        "Which channel name should refund approval requests be sent to?",
+    ],
+    "account_manager": [
+        "How do invoicing rules differ for small-office customers compared with household boxes?",
+        "What advance notice period applies to changes or skips for small-office customers?",
+        "What minimum order or box quantities apply to small-office accounts?",
+        "Who has authority to decide cancellations for small-office customer accounts?",
+        "What should the desk do when a small-office customer opens an invoice dispute?",
     ],
 }
 

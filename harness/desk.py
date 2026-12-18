@@ -26,11 +26,15 @@ from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal as D
 
 from . import config, log, stage
-from .intent import classify, classify_ticket, find_order_ref, words
-from .policy import Case, Line, POLICY_V1, Policy, decide, money
+from .intent import classify, classify_ticket, find_order_ref, ticket_domain, words
+from .policy import Case, Decision, Line, POLICY_V1, Policy, decide, money
 from .world import WorldClient, WorldError, WorldUnavailable
 
-SIGN = "Halden Trail Support"
+
+class _LookupFailure(Exception):
+    """Non-outage lookup/shape failure that must hand the ticket to a person."""
+
+
 CLAUSE = {
     "R1": "the return window (R1)", "R2": "our late-return policy (R2)", "R3": "our defect cover (R3)",
     "R4": "our final-sale rule (R4)", "R5": "our shipping and label rule (R5)", "R6": "our refund cap (R6)",
@@ -307,10 +311,13 @@ class Ctx:
     """One delivery's working context."""
     def __init__(self, product: dict, deadline: float):
         w = product["world"]
+        for sk in ("app_token", "webhook_secret", "factory_token", "inbound_secret"):
+            log.register_secret(w.get(sk))
         self.product = product
         self.pid = product["product_id"]
         self.world = WorldClient(w["mcp_url"], w["app_token"], label="live")
         self.deadline = deadline
+        self.scout_calls: list[dict] = []
 
 
 class Desk:
@@ -407,11 +414,18 @@ class Desk:
             t0 = time.time()
             try:
                 result = self._process(args)
-            except (WorldUnavailable, WorldError) as e:
+            except WorldUnavailable as e:
                 log.capture("deliver_failed", request_id=rid, error=str(e)[:300])
                 self._queue_retry(args)
                 out = {"request_id": rid, "status": "deferred", "served_by_version": "",
                        "summary": "A service was unavailable; the request is queued and will be retried."}
+                self._log_delivery(args, out, time.time() - t0)
+                return out
+            except Exception as e:
+                err_type = type(e).__name__
+                log.capture("deliver_error_unprocessed", request_id=rid, error=f"{err_type}: {e}"[:300])
+                out = {"request_id": rid, "status": "handled", "served_by_version": "",
+                       "summary": f"Not processed (internal error: {err_type}). No action was taken; a person needs to look at this ticket."}
                 self._log_delivery(args, out, time.time() - t0)
                 return out
             self.store.put("deliveries", key, result)
@@ -460,13 +474,19 @@ class Desk:
             return {"request_id": rid, "status": "rejected", "served_by_version": "",
                     "summary": "No live version yet."}
         ctx = Ctx(product, time.time() + config.deliver_budget_seconds())
-        log.capture("deliver_in", request_id=rid, kind=kind, virtual_now=vnow, payload=payload,
+        safe_payload = self._safe_ticket_payload(payload) if (kind == "ticket.created" or kind.startswith("ticket.")) else payload
+        log.capture("deliver_in", request_id=rid, kind=kind, virtual_now=vnow, payload=safe_payload,
                     version=pol.version)
         if kind == "ticket.created" or kind.startswith("ticket."):
             status, summary = self._ticket(ctx, pol, rid, vnow, payload)
         elif kind == "approval.decided":
             status, summary = self._approval(ctx, pol, rid, payload)
+        elif kind == "schedule.packing_report":
+            log.capture("schedule_packing_report", request_id=rid, kind=kind, virtual_now=vnow, payload=payload)
+            status, summary = "handled", f"No job defined for {kind}; nothing to do."
         else:
+            if kind.startswith("schedule."):
+                log.capture("schedule_job", request_id=rid, kind=kind, virtual_now=vnow, payload=payload)
             status, summary = "handled", f"No job defined for {kind}; nothing to do."
         return {"request_id": rid, "status": status, "served_by_version": pol.version, "summary": summary}
 
@@ -479,7 +499,7 @@ class Desk:
         if done is not None:
             return done["result"]
         try:
-            res = ctx.world.call(tool, {**args, "idempotency_key": key}, ctx.deadline)
+            res = self._call_world(ctx, tool, {**args, "idempotency_key": key}, getattr(ctx, "scout_calls", None))
         except WorldError as e:
             # Some tools are optional across worlds (e.g. notes/labels). If the tool doesn't exist, skip it.
             optional_roles = {"note", "label", "exchange", "replacement", "customer_returns"}
@@ -491,82 +511,204 @@ class Desk:
         self.store.put("actions", k, {"tool": tool, "args": args, "result": res})
         return res
 
+    def _safe_ticket_payload(self, payload) -> dict:
+        if not isinstance(payload, dict):
+            return {}
+        allowed = (
+            "ticket_id", "id", "ticket", "order_id", "order_number", "order",
+            "customer_id", "customer", "email", "customer_email", "requester_email",
+            "subject", "title", "body", "text", "message", "messages", "comments", "description",
+        )
+        out = {}
+        for k in allowed:
+            if k in payload and payload[k] is not None:
+                v = payload[k]
+                if isinstance(v, dict):
+                    v = {sk: sv for sk, sv in v.items()
+                         if not any(b in str(sk).lower() for b in ("token", "secret", "auth", "header", "key", "password"))}
+                out[k] = v
+        return out
+
+    @staticmethod
+    def _result_preview(res) -> str:
+        try:
+            txt = res if isinstance(res, str) else json.dumps(res, default=str)
+        except Exception:
+            txt = str(res)
+        return txt[:500]
+
+    def _call_world(self, ctx: Ctx, tool: str, args: dict, scout: list[dict] | None = None):
+        try:
+            res = ctx.world.call(tool, args, ctx.deadline)
+        except WorldUnavailable:
+            if scout is not None:
+                scout.append({"tool": tool, "result": "WorldUnavailable"})
+            raise
+        except Exception as e:
+            if scout is not None:
+                scout.append({"tool": tool, "result": f"{type(e).__name__}: {e}"[:500]})
+            raise
+        if scout is not None:
+            scout.append({"tool": tool, "result": self._result_preview(res)})
+        return res
+
+    def _handoff_reason(self, ctx: Ctx, tid: str, th: str, pol: Policy, reason: str, note: list[str]):
+        detail = str(reason or "lookup failed")[:200]
+        dec = Decision("hand_to_person", ["R11"], detail=detail)
+        try:
+            self.act(ctx, pol.tool("note"), {"ticket_id": tid, "note":
+                     f"Handed to a person: {detail} (R11)."}, f"{tid}:{th}:note", role="note")
+            return self._say(ctx, tid, th, "with_person", dec, pol, note,
+                             "Thank you for contacting us. A member of our team will look at this personally (R11).",
+                             f"Handed to a person: {detail}.")
+        except WorldUnavailable:
+            raise
+        except Exception:
+            out = ("handled", f"Handed to a person: {detail}.")
+            self.store.put("tickets", f"{ctx.pid}:{tid}:{th}", {"status": out[0], "summary": out[1]})
+            return out
+
     # ----- ticket.created -----
     def _ticket(self, ctx, pol, rid, vnow, payload):
         tid = str(first(payload, "ticket_id", "id", "ticket", default=rid))
-        ticket = dict(payload)
-        got = ctx.world.call(pol.tool("get_ticket"), {"ticket_id": tid}, ctx.deadline)
-        if isinstance(got, dict):
-            raw = got
-            got_u = unwrap(got)
-            inner = got_u.get("ticket") if isinstance(got_u.get("ticket"), dict) else got_u
-            ticket = {**inner, **payload}
-            # guide: read top-level text when present (also inside envelopes)
-            top_text = raw.get("text") or got_u.get("text")
-            if not top_text and isinstance(raw.get("data"), dict):
-                top_text = (raw["data"].get("response") or {}).get("text") or raw["data"].get("text")
-            if top_text:
-                ticket["text"] = top_text
-            replies = got_u.get("replies") or (raw.get("data", {}).get("response", {}) if isinstance(raw.get("data"), dict) else {}).get("replies")
-            if replies:
-                ticket["messages"] = [r for r in replies if isinstance(r, dict)
-                                      and str(r.get("author", r.get("from", ""))).lower() in ("customer", "")]
-        text = ticket_text(ticket)
-        if not str(text).strip():
-            log.capture("missing_data", ticket_id=tid, field="ticket_text", raw=got if isinstance(got, dict) else str(got)[:500])
-            raise WorldUnavailable(f"empty ticket text for {tid}")
-        th = h(text)
-        seen = self.store.get("tickets", f"{ctx.pid}:{tid}:{th}")
-        if seen:                                      # replay under a new request id: do nothing twice
-            return seen["status"], seen["summary"] + " (already handled earlier)"
-        run_id = str(ctx.product.get("run_id") or "")
-        flags, routing_info = classify_ticket(text, product=ctx.pid, run_id=run_id)
-        stage.record_routing(
-            product=ctx.pid,
-            run_id=run_id,
-            ticket_id=tid,
-            routing=routing_info["routing"],
-            calls_avoided=routing_info["calls_avoided"],
-            fallback_used=routing_info["fallback_used"],
-            reason=routing_info["reason"],
-            stage="intent_flags",
-        )
-        email = ticket_email(ticket)
-        today = parse_date(vnow) or date.today()      # virtual time first; machine clock only as a last resort
+        ticket = dict(payload) if isinstance(payload, dict) else {}
+        scout_calls = getattr(ctx, "scout_calls", None)
+        if scout_calls is None:
+            scout_calls = []
+        safe_payload = self._safe_ticket_payload(payload)
+        try:
+            try:
+                got = self._call_world(ctx, pol.tool("get_ticket"), {"ticket_id": tid}, scout_calls)
+            except WorldUnavailable:
+                raise
+            except Exception as e:
+                if not ticket_text(ticket).strip():
+                    raise _LookupFailure(f"ticket lookup failed: {e}") from e
+                got = None
+            if isinstance(got, dict):
+                raw = got
+                got_u = unwrap(got)
+                inner = got_u.get("ticket") if isinstance(got_u.get("ticket"), dict) else got_u
+                ticket = {**inner, **(payload if isinstance(payload, dict) else {})}
+                # guide: read top-level text when present (also inside envelopes)
+                top_text = raw.get("text") or got_u.get("text")
+                if not top_text and isinstance(raw.get("data"), dict):
+                    top_text = (raw["data"].get("response") or {}).get("text") or raw["data"].get("text")
+                if top_text:
+                    ticket["text"] = top_text
+                replies = got_u.get("replies") or (raw.get("data", {}).get("response", {}) if isinstance(raw.get("data"), dict) else {}).get("replies")
+                if replies:
+                    ticket["messages"] = [r for r in replies if isinstance(r, dict)
+                                          and str(r.get("author", r.get("from", ""))).lower() in ("customer", "")]
+            elif got is not None and not ticket_text(ticket).strip():
+                raise _LookupFailure(f"ticket lookup returned unexpected shape ({type(got).__name__})")
+            text = ticket_text(ticket)
+            if not str(text).strip():
+                log.capture("missing_data", ticket_id=tid, field="ticket_text", raw=got if isinstance(got, dict) else str(got)[:500])
+                raise WorldUnavailable(f"empty ticket text for {tid}")
+            th = h(text)
+            seen = self.store.get("tickets", f"{ctx.pid}:{tid}:{th}")
+            if seen:                                      # replay under a new request id: do nothing twice
+                return seen["status"], seen["summary"] + " (already handled earlier)"
+            run_id = str(ctx.product.get("run_id") or "")
+            flags, routing_info = classify_ticket(text, product=ctx.pid, run_id=run_id)
+            domain = ticket_domain(text)
+            modeled_domains = self._modeled_domains(ctx)
+            unmodeled_domain = domain if (domain and domain not in modeled_domains) else ""
+            stage.record_routing(
+                product=ctx.pid,
+                run_id=run_id,
+                ticket_id=tid,
+                routing=routing_info["routing"],
+                calls_avoided=routing_info["calls_avoided"],
+                fallback_used=routing_info["fallback_used"],
+                reason=(f"domain:{unmodeled_domain}" if unmodeled_domain else routing_info["reason"]),
+                stage="intent_flags",
+            )
+            email = ticket_email(ticket)
+            today = parse_date(vnow) or date.today()      # virtual time first; machine clock only as a last resort
+            if unmodeled_domain:
+                return self._finish(
+                    ctx, tid, th, None, pol, None, None, text, flags,
+                    Case(today, today, Line("?", "?", D("0")), identified=True, unmodeled_rule=unmodeled_domain),
+                )
 
-        # ---- R9: who is this and which order? ----
-        # A definitive "no order for this customer" is R9 (ask, take no money action).
-        # A *failed* lookup (outage/error from get_order) was already raised by
-        # _find_order, so it defers instead of being mistaken for an unidentified customer.
-        order = self._find_order(ctx, pol, ticket, text, email)
-        if order is None:
-            flags["identified"] = False
-            return self._finish(ctx, tid, th, None, pol, None, None, text, flags,
-                                Case(today, today, Line("?", "?", D("0")), identified=False))
-        if not order.get("lines"):
-            log.capture("missing_data", ticket_id=tid, field="order_lines", order_id=order.get("id"))
-            raise WorldUnavailable(f"order lines missing for {tid}")
-        line = pick_line(order["lines"], text)
-        if line is None:
-            return self._ask_which_item(ctx, pol, tid, th)
-        delivered = order["delivered"] or today
-        customer_id = order.get("customer") or order.get("email") or email
-        lookback_days = self._repeat_lookback_days(ctx)
-        returns_raw = ctx.world.call(
-            pol.tool("customer_returns"), {"customer": customer_id, "email": customer_id, "days": lookback_days}, ctx.deadline)
-        log.capture("customer_returns", ticket_id=tid, customer=customer_id, days=lookback_days, raw=returns_raw)
-        returns = parse_returns_count(returns_raw)
-        if returns is None:
-            log.capture("missing_data", ticket_id=tid, field="customer_returns", customer=customer_id,
-                        raw=returns_raw)
-            raise WorldUnavailable(f"returns count unavailable for {tid}")
-        case = Case(
-            today=today, delivered=delivered, line=line, identified=True, gift=order["gift"],
-            shipping_fee=order["shipping_fee"], open_dispute=order["open_dispute"], recent_returns=returns,
-            part_name=pick_part(line, text), injury=flags["injury"], legal=flags["legal"],
-            defective=flags["defective"], wrong_item=flags["wrong_item"], missing_parts=flags["missing_parts"],
-            wants=flags["wants"])
-        return self._finish(ctx, tid, th, None, pol, order, line, text, flags, case)
+            # ---- R9: who is this and which order? ----
+            # A definitive "no order for this customer" is R9 (ask, take no money action).
+            # A *failed* lookup (outage/error/bad shape) hands to a person instead of guessing.
+            try:
+                order = self._find_order(ctx, pol, ticket, text, email, scout=scout_calls)
+            except _LookupFailure as lf:
+                return self._handoff_reason(ctx, tid, th, pol, str(lf), [])
+            if order is None:
+                flags["identified"] = False
+                return self._finish(ctx, tid, th, None, pol, None, None, text, flags,
+                                    Case(today, today, Line("?", "?", D("0")), identified=False))
+            has_request = bool(
+                flags.get("defective")
+                or flags.get("wrong_item")
+                or flags.get("missing_parts")
+                or flags.get("wants") in ("refund", "replacement", "credit", "exchange")
+            )
+            if not order.get("lines"):
+                return self._handoff_reason(ctx, tid, th, pol, f"order lines missing for {tid}", [])
+            line = pick_line(order["lines"], text)
+            if line is None:
+                if not has_request:
+                    return self._handoff_reason(ctx, tid, th, pol, "no recognised request", [])
+                return self._ask_which_item(ctx, pol, tid, th)
+            delivered = order["delivered"] or today
+            customer_id = order.get("customer") or order.get("email") or email
+            lookback_days = self._repeat_lookback_days(ctx)
+            try:
+                returns_raw = self._call_world(
+                    ctx, pol.tool("customer_returns"),
+                    {"customer": customer_id, "email": customer_id, "days": lookback_days},
+                    scout_calls,
+                )
+            except WorldUnavailable:
+                raise
+            except Exception as e:
+                return self._handoff_reason(ctx, tid, th, pol, f"customer returns lookup failed: {e}", [])
+            log.capture("customer_returns", ticket_id=tid, customer=customer_id, days=lookback_days, raw=returns_raw)
+            returns = parse_returns_count(returns_raw)
+            if returns is None:
+                log.capture("missing_data", ticket_id=tid, field="customer_returns", customer=customer_id,
+                            raw=returns_raw)
+                raise WorldUnavailable(f"returns count unavailable for {tid}")
+            case = Case(
+                today=today, delivered=delivered, line=line, identified=True, gift=order["gift"],
+                shipping_fee=order["shipping_fee"], open_dispute=order["open_dispute"], recent_returns=returns,
+                part_name=pick_part(line, text), injury=flags["injury"], legal=flags["legal"],
+                defective=flags["defective"], wrong_item=flags["wrong_item"], missing_parts=flags["missing_parts"],
+                wants=flags["wants"])
+            if not has_request and not (case.injury or case.legal or case.open_dispute or case.recent_returns > pol.repeat_limit):
+                return self._handoff_reason(ctx, tid, th, pol, "no recognised request", [])
+            return self._finish(ctx, tid, th, None, pol, order, line, text, flags, case)
+        except _LookupFailure as lf:
+            return self._handoff_reason(ctx, tid, h(str(lf)), pol, str(lf), [])
+        except WorldUnavailable:
+            raise
+        except Exception as e:
+            return self._handoff_reason(ctx, tid, h(tid), pol, f"ticket processing failed: {type(e).__name__}: {e}", [])
+        finally:
+            log.capture(
+                "ticket_scout",
+                ticket_id=tid,
+                request_id=rid,
+                payload=safe_payload,
+                tools_called=[c["tool"] for c in scout_calls],
+                tool_results=scout_calls,
+            )
+
+    def _modeled_domains(self, ctx: Ctx) -> set[str]:
+        mold = ctx.product.get("mold") if isinstance(ctx.product.get("mold"), dict) else None
+        if not mold:
+            stored = self.store.get("molds", ctx.pid)
+            if isinstance(stored, dict):
+                mold = stored
+        raw = (mold or {}).get("modeled_domains") or []
+        return {str(x) for x in raw if x}
 
     def _repeat_lookback_days(self, ctx: Ctx) -> int:
         mold = ctx.product.get("mold") if isinstance(ctx.product.get("mold"), dict) else None
@@ -581,44 +723,69 @@ class Desk:
         except (TypeError, ValueError):
             return 90
 
-    def _find_order(self, ctx, pol, ticket, text, email):
+    def _find_order(self, ctx, pol, ticket, text, email, scout=None):
         ref = first(ticket, "order_id", "order_number", "order") or find_order_ref(text)
         if isinstance(ref, dict):
             ref = first(ref, "id", "order_id", "number")
         if ref:
-            # Never swallow errors from get_order: an outage must defer the delivery.
-            return self._get_order(ctx, pol, str(ref))
+            return self._get_order(ctx, pol, str(ref), scout=scout)
         if email:
-            # A failed lookup must defer; only a definitive empty result means R9.
-            found = ctx.world.call(pol.tool("find_orders"), {"email": email}, ctx.deadline)
-            items = found if isinstance(found, list) else first(found, "orders", "results", "items", default=[])
-            items = items or []
+            try:
+                found = self._call_world(ctx, pol.tool("find_orders"), {"email": email}, scout)
+            except WorldUnavailable:
+                raise
+            except Exception as e:
+                raise _LookupFailure(f"customer lookup failed: {e}") from e
+            if not isinstance(found, dict):
+                raise _LookupFailure(f"customer lookup returned unexpected shape ({type(found).__name__})")
+            unwrapped = unwrap(found)
+            if not isinstance(unwrapped, dict):
+                raise _LookupFailure(f"customer lookup returned unexpected shape ({type(unwrapped).__name__})")
+            if not any(k in unwrapped for k in ("orders", "results", "items")):
+                raise _LookupFailure("customer lookup returned empty or unexpected dict")
+            items = first(unwrapped, "orders", "results", "items", default=[])
+            if not isinstance(items, list):
+                raise _LookupFailure(f"customer lookup returned non-list items ({type(items).__name__})")
             if len(items) == 1:
                 ident = first(items[0], "order_id", "id", "order_number", "number") if isinstance(items[0], dict) \
                     else items[0]
-                return self._get_order(ctx, pol, str(ident))
+                if not ident or not isinstance(ident, (str, int)):
+                    raise _LookupFailure("customer lookup returned order item without id")
+                return self._get_order(ctx, pol, str(ident), scout=scout)
             if len(items) > 1:                         # several orders: choose by item words
                 cands = []
                 for it in items:
                     ident = first(it, "order_id", "id", "order_number", "number") if isinstance(it, dict) else it
-                    cands.append(self._get_order(ctx, pol, str(ident)))
+                    if not ident or not isinstance(ident, (str, int)):
+                        raise _LookupFailure("customer lookup returned order item without id")
+                    cands.append(self._get_order(ctx, pol, str(ident), scout=scout))
                 tw = words(text)
                 best = sorted(cands, key=lambda o: -max([len(tw & words(l.name)) for l in o["lines"]] or [0]))
                 if best and max([len(tw & words(l.name)) for l in best[0]["lines"]] or [0]) > 0:
                     return best[0]
         return None
 
-    def _get_order(self, ctx, pol, ref):
-        raw = ctx.world.call(pol.tool("get_order"), {"order_id": ref}, ctx.deadline)
-        order = parse_order(raw if isinstance(raw, dict) else {})
+    def _get_order(self, ctx, pol, ref, scout=None):
+        try:
+            raw = self._call_world(ctx, pol.tool("get_order"), {"order_id": ref}, scout)
+        except WorldUnavailable:
+            raise
+        except Exception as e:
+            raise _LookupFailure(f"order lookup failed: {e}") from e
+        if not isinstance(raw, dict):
+            raise _LookupFailure(f"order lookup returned unexpected shape ({type(raw).__name__})")
+        try:
+            order = parse_order(raw)
+        except Exception as e:
+            raise _LookupFailure(f"order lookup parse failed: {e}") from e
         if not order["id"]:
             order["id"] = ref
         if not order["lines"]:
-            raise WorldError("order has no lines")
+            raise _LookupFailure("order lookup returned empty or unparseable order (no lines)")
         return order
 
     def _ask_which_item(self, ctx, pol, tid, th):
-        sign = getattr(pol, "signature", SIGN) or SIGN
+        sign = (getattr(pol, "signature", "") or "").strip() or "Customer Support"
         self.act(ctx, pol.tool("reply"), {"ticket_id": tid, "message":
                  f"Hello, thanks for getting in touch. Which item from your order would you like to return? "
                  f"Please tell us the item name.\n\n{sign}"}, f"{tid}:{th}:reply", role="reply")
@@ -847,7 +1014,7 @@ class Desk:
                 extra += f" It includes a {int(pol.late_credit_bonus * 100)}% late-return bonus."
             clauses = ", ".join(sorted(set(dec.rules), key=lambda r: int(r[1:])))
             body = f"We have {what} ${dec.total}{where}.{extra} Rules applied: {clauses}."
-        sign = getattr(pol, "signature", SIGN) or SIGN
+        sign = (getattr(pol, "signature", "") or "").strip() or "Customer Support"
         text = f"Hello,\n\n{body}\n\n{sign}"
         self.act(ctx, pol.tool("reply"), {"ticket_id": tid, "message": text}, f"{tid}:{th}:reply", role="reply")
         for n in notes:

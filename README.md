@@ -99,4 +99,4 @@ git status --short
 - Secrets (`whsec_...`, `SIMHOURS_MODEL_API_KEY`, `HARNESS_MODEL_API_KEY`) live only in env vars or `data/secret.txt` (never put API keys in `routing.json`, code, logs, or committed files; `data/` is gitignored).
 - Relay transport is **not** implemented (HTTPS only).
 - Check `CLAIMS.md` for the full list of disclosed gaps and unmeasured items.
-- Unmodeled discovery rules are recorded in the mold (mold.json/MOLD.md) with conversation evidence, and decide() hands off to a person when Case.unmodeled_rule is set. Nothing in desk.py sets Case.unmodeled_rule from live ticket text yet, so this does **not** protect live traffic (evidence/gap recording only; not a live-traffic claim).
+- Unmodeled discovery rules are recorded in the mold (mold.json/MOLD.md) with conversation evidence, and decide() hands off to a person when Case.unmodeled_rule is set. desk.py now sets Case.unmodeled_rule from ticket text only for the seven keyword domains in ticket_domain (allergen, skip, pause, cancel_subscription, address_change, meal_swap, invoice); other unmodeled rules found in discovery are recorded in the mold only.

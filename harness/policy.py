@@ -64,7 +64,7 @@ class Policy:
     late_credit_bonus: Decimal = D("0")  # 0.10 = +10% on late-return store credit
     tools: dict = field(default_factory=lambda: dict(DEFAULT_TOOLS))
     approval_channel: str = "refund-approvals"
-    signature: str = "Halden Trail Support"
+    signature: str = "Customer Support"
     out_of_stock_action: str = "refund"
     unmodeled_rules: list = field(default_factory=list)  # discovered rules we cannot safely model as numbers
 
@@ -123,7 +123,7 @@ class Policy:
             late_credit_bonus=D(str(d.get("late_credit_bonus", "0"))),
             tools=tools,
             approval_channel=str(d.get("approval_channel") or "refund-approvals"),
-            signature=str(d.get("signature") or "Halden Trail Support"),
+            signature=str(d.get("signature") or "Customer Support"),
             out_of_stock_action=str(d.get("out_of_stock_action") or "refund"),
             unmodeled_rules=list(d.get("unmodeled_rules") or []),
         )

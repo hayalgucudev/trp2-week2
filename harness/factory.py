@@ -238,8 +238,16 @@ def _propose_and_verify_mold(answers: list[dict], pid: str, run_id: str) -> dict
 
 def role_key(person: dict) -> str:
     t = (str(person.get("role", "")) + " " + str(person.get("display_name", person.get("name", "")))).lower()
+    if "account manager" in t:
+        return "account_manager"
+    if re.search(r"\baccounts\b", t):
+        return "accounts"
     if "financ" in t:
         return "finance"
+    if "kitchen" in t:
+        return "kitchen"
+    if "customer care" in t or "care lead" in t:
+        return "care"
     if "support" in t or "team lead" in t:
         return "support"
     if re.search(r"\bit\b|systems|technolog|engineer", t):
@@ -319,6 +327,40 @@ def _discover_tools_map(world_tools: dict | None) -> tuple[dict[str, str], list[
             mapping[role] = default_name
             defaulted.append(role)
     return mapping, defaulted
+
+
+_WORLD_TOOL_PREFIXES = (
+    "helpdesk_",
+    "orders_",
+    "subscription_",
+    "payments_",
+    "teamchat_",
+    "policy_",
+    "kitchen_",
+)
+
+
+def _world_tools_inventory(
+    world_tools: dict | None,
+    tools_map: dict[str, str],
+    defaulted_tools: list[str],
+) -> dict[str, list[dict]]:
+    """Group every tool listed by the world under its prefix; mark unmapped tools explicitly."""
+    inv: dict[str, list[dict]] = {p: [] for p in _WORLD_TOOL_PREFIXES}
+    inv["other"] = []
+    mapped_roles: dict[str, list[str]] = {}
+    for role, tool_name in sorted(tools_map.items()):
+        if role not in defaulted_tools and tool_name:
+            mapped_roles.setdefault(tool_name, []).append(role)
+    for raw_name in sorted((world_tools or {}).keys()):
+        low = str(raw_name).lower()
+        group = next((p for p in _WORLD_TOOL_PREFIXES if low.startswith(p)), "other")
+        roles = mapped_roles.get(raw_name)
+        if roles:
+            inv[group].append({"name": raw_name, "role": ", ".join(roles), "status": "mapped"})
+        else:
+            inv[group].append({"name": raw_name, "role": "unmapped", "status": "unmapped"})
+    return inv
 
 
 def _set(store, order_key, **fields):
@@ -862,10 +904,52 @@ class Factory:
         grab("repeat_limit", ans_for("ops", "repeat returns"),
              r"(?:more than|over|above|>)\s*(\d{1,2})\s+returns?\b|(\d{1,2})\s+returns?", int, 3,
              persona="ops", keyword="repeat returns", why_default="No clear repeat-return threshold was confirmed in discovery; kept safe baseline 3 returns in 90 days.")
-        grab("signature", ans_for("support", "reply signature"),
-             r"(?:signed|signature(?:\s+is|\s+uses?|\s+use)?|reply signature[^\w]{0,10})\s*['\"]?([A-Za-z0-9][A-Za-z0-9 _.-]{2,60}?)['\"]?(?:\.|$)",
-             lambda s: s.strip(), "Halden Trail Support",
-             persona="support", keyword="reply signature", why_default="No reply signature was confirmed in discovery; kept baseline 'Halden Trail Support'.")
+        sig_persona, sig_keyword = "support", "reply signature"
+        if not any(a["persona"] == "support" and "reply signature" in str(a.get("question", "")).lower() for a in answers):
+            if any(a["persona"] == "care" and ("signed with" in str(a.get("question", "")).lower() or "signature" in str(a.get("question", "")).lower()) for a in answers):
+                sig_persona, sig_keyword = "care", "signed with"
+        sig_pattern = (
+            r"(?:signed(?:\s+(?:with|as))?|signature(?:\s+is|\s+uses?|\s+use)?|"
+            r"reply signature[^\w]{0,10}|sign\s+(?:replies\s+)?(?:with|as))"
+            r"\s*[:=]?\s*['\"]?([A-Za-z0-9][A-Za-z0-9 _.-]{2,60}?)['\"]?(?:\.|$)"
+        )
+        grab("signature", ans_for(sig_persona, sig_keyword),
+             sig_pattern,
+             lambda s: s.strip(), "Customer Support",
+             persona=sig_persona, keyword=sig_keyword,
+             why_default="No reply signature was confirmed in discovery; kept neutral baseline 'Customer Support'.")
+        if any(d.get("field") == "signature" for d in defaults):
+            for i, a in enumerate(answers, 1):
+                if not a.get("evidence_usable", True):
+                    continue
+                ql = str(a.get("question", "")).lower()
+                if a.get("persona") == sig_persona and (sig_keyword in ql or "signed with" in ql or "signature" in ql):
+                    cand = str(a.get("answer", "")).strip().strip("'\". ").strip()
+                    low = cand.lower()
+                    bad_sig = (
+                        low in {"yes", "no", "none", "n/a", "unknown"}
+                        or low.startswith(("no ", "not ", "none", "nothing", "don't", "do not", "doesn't",
+                                           "any ", "whatever", "unsure", "unknown", "default", "(no answer"))
+                        or any(w in low for w in ("preference", "up to you", "doesn't matter", "don't care", "don't mind", "no rule"))
+                        or len(cand.split()) > 5
+                    )
+                    if (
+                        cand
+                        and not bad_sig
+                        and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9 _.-]{2,60}", cand)
+                    ):
+                        parsed["signature"] = cand
+                        defaults[:] = [d for d in defaults if d.get("field") != "signature"]
+                        ev = f"conversations/{pid}/{args.get('run_id','run')}.md#Q{i}"
+                        for dec in decisions:
+                            if dec.get("field") == "signature":
+                                dec.clear()
+                                dec.update({
+                                    "field": "signature", "value": cand, "source": "confirmed",
+                                    "method": "regex", "evidence": ev, "quote": str(a.get("answer", ""))[:180],
+                                })
+                                break
+                        break
 
         # Optional holiday window and out-of-stock / channel settings when mentioned in discovery or policy pages
         combined_text = all_ans_text()
@@ -995,11 +1079,16 @@ class Factory:
         out_of_stock_action = "credit" if re.search(r"out-of-stock[^.\n]{0,50}credit", combined_text, re.I) else "refund"
 
         tools_map, defaulted_tools = _discover_tools_map(world_tools)
+        world_tools_inv = _world_tools_inventory(world_tools, tools_map, defaulted_tools)
         if world_tools:
+            mapped_names = sorted({
+                v for k, v in tools_map.items()
+                if k not in defaulted_tools and v in world_tools
+            })
             decisions.append({
-                "field": "tools", "value": f"{len(tools_map)} tools mapped",
+                "field": "tools", "value": f"{len(mapped_names)}/{len(world_tools)} tools mapped",
                 "source": "confirmed", "method": "regex", "evidence": f"conversations/{pid}/{args.get('run_id','run')}.md#Q1",
-                "quote": ", ".join(sorted(tools_map.values()))[:180],
+                "quote": ", ".join(mapped_names)[:180],
             })
 
         # Rules mentioned in answers but not safely modelable as deterministic numbers/thresholds.
@@ -1053,7 +1142,7 @@ class Factory:
             unmodeled_rules=unmodeled_rules,
         )
         mold = {"product_id": pid, "request": args.get("request_text", ""), "answers": answers,
-                "tools": tools_map,
+                "tools": tools_map, "world_tools": world_tools_inv,
                 "policy": pol.to_dict(), "defaults": defaults, "decisions": decisions,
                 "unmodeled_rules": unmodeled_rules,
                 "success": "70% routine tickets closed without a person; zero policy breaches"}
@@ -1281,6 +1370,20 @@ class Factory:
                     lines.append(f"- UNMODELED (hand-to-person if case depends on this): {r.get('rule','')} (evidence: {r.get('evidence','')})")
                 else:
                     lines.append(f"- UNMODELED (hand-to-person if case depends on this): {r}")
+        world_tools_inv = mold.get("world_tools") or {}
+        if world_tools_inv:
+            lines += ["", "## World tools inventory", ""]
+            for prefix in (*_WORLD_TOOL_PREFIXES, "other"):
+                entries = world_tools_inv.get(prefix) or []
+                if not entries:
+                    lines.append(f"- `{prefix}`: (none)")
+                    continue
+                lines.append(f"- `{prefix}`:")
+                for ent in entries:
+                    if ent.get("status") == "mapped":
+                        lines.append(f"  - `{ent.get('name')}` -> mapped role `{ent.get('role')}`")
+                    else:
+                        lines.append(f"  - `{ent.get('name')}` -> unmapped (not used)")
         if default_fields:
             lines += ["", "## Defaults (not explicitly confirmed)", ""]
             for dname in sorted(default_fields):

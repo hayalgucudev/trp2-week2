@@ -11,22 +11,56 @@ when Parrot asks "what happened in your harness?".
 """
 import json
 import os
+import re
 import threading
 import time
 
 from . import config
 
 _lock = threading.Lock()
-_SECRET_KEYS = {"factory_token", "app_token", "authorization", "secret", "token", "api_key", "key"}
+_SECRET_KEYS = {
+    "factory_token", "app_token", "authorization", "secret", "token", "api_key", "key",
+    "webhook_secret", "inbound_secret", "x-simhours-signature",
+}
+_SECRET_ENV_VARS = (
+    "SIMHOURS_SIGNING_SECRET",
+    "SIMHOURS_SECRET",
+    "SIMHOURS_MODEL_API_KEY",
+    "HARNESS_MODEL_API_KEY",
+    "SIMHOURS_GIT_REMOTE",
+)
+_RUNTIME_SECRETS: set[str] = set()
+
+
+def register_secret(val: str | None) -> None:
+    s = str(val or "").strip()
+    if len(s) >= 6:
+        _RUNTIME_SECRETS.add(s)
+
+
+def _scrub_str(s: str) -> str:
+    out = re.sub(r"whsec_\S+", "[REDACTED]", s)
+    out = re.sub(r"(?i)bearer\s+\S+", "Bearer [REDACTED]", out)
+    secrets = [os.environ.get(k, "").strip() for k in _SECRET_ENV_VARS]
+    sec_file = config.secret()
+    if sec_file:
+        secrets.append(sec_file)
+    secrets.extend(_RUNTIME_SECRETS)
+    for val in secrets:
+        if val and len(val) >= 6:
+            out = out.replace(val, "[REDACTED]")
+    if len(out) > 4000:
+        return out[:4000] + "...[cut]"
+    return out
 
 
 def _scrub(o):
     if isinstance(o, dict):
-        return {k: ("***" if k.lower() in _SECRET_KEYS else _scrub(v)) for k, v in o.items()}
+        return {k: ("***" if str(k).lower() in _SECRET_KEYS else _scrub(v)) for k, v in o.items()}
     if isinstance(o, list):
         return [_scrub(v) for v in o]
-    if isinstance(o, str) and len(o) > 4000:
-        return o[:4000] + "...[cut]"
+    if isinstance(o, str):
+        return _scrub_str(o)
     return o
 
 

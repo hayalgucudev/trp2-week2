@@ -42,7 +42,7 @@ When `submit_order(kind="new_product")` arrives, it returns `accepted: true` imm
 
 
 ## Known limits / not measured (explicit)
-- **Unmodeled discovery rules (not a live-traffic claim):** unmodeled_rules are recorded in the mold (mold.json/MOLD.md) with conversation evidence, and decide() hands off to a person when Case.unmodeled_rule is set. Nothing in desk.py sets Case.unmodeled_rule from live ticket text yet, so this does **not** protect live traffic (evidence/gap recording only).
+- **Unmodeled discovery rules (not a live-traffic claim):** unmodeled_rules are recorded in the mold (mold.json/MOLD.md) with conversation evidence, and decide() hands off to a person when Case.unmodeled_rule is set. desk.py now sets Case.unmodeled_rule from ticket text only for the seven keyword domains in ticket_domain (allergen, skip, pause, cancel_subscription, address_change, meal_swap, invoice); other unmodeled rules found in discovery are recorded in the mold only.
 
 ## Principle: Models Propose, Code Validates and Falls Back
 A model may only **PROPOSE**. Code validates every proposal. Money amounts always come from order data and deterministic arithmetic (`harness/policy.py`), never from a model. If a model is missing, slow, over budget, or returns anything invalid, the harness silently uses the deterministic baseline and records in `mold["decisions"]` / `ledger/ledger.jsonl` which path was used. With no model configured (or all stages in `routing.json` set to `enabled: false`), behavior is byte-for-byte identical to the deterministic path and all baseline tests pass.

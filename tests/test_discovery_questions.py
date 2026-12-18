@@ -274,6 +274,75 @@ class DiscoveryQuestionBankTests(unittest.TestCase):
         finally:
             self._restore(old, td, s)
 
+    def test_larkspur_roles_map_and_questions_are_valid(self):
+        import re
+        from harness.factory import Factory, role_key
+        from harness.questions import BANK, questions_for_role
+        from harness.store import Store
+
+        # Halden roles remain intact
+        self.assertEqual(role_key({"role": "head of customer operations"}), "ops")
+        self.assertEqual(role_key({"role": "finance lead"}), "finance")
+        self.assertEqual(role_key({"role": "support team lead"}), "support")
+        self.assertEqual(role_key({"role": "IT"}), "it")
+
+        # Larkspur roles map distinctly and do not fall through to ops
+        self.assertEqual(role_key({"role": "customer care lead", "display_name": "Roisin"}), "care")
+        self.assertEqual(role_key({"role": "kitchen operations", "display_name": "Declan"}), "kitchen")
+        self.assertEqual(role_key({"role": "accounts", "display_name": "Aoife"}), "accounts")
+        self.assertEqual(role_key({"role": "account manager", "display_name": "Tomas"}), "account_manager")
+
+        for rname in ("care", "kitchen", "accounts", "account_manager"):
+            qs = questions_for_role(rname)
+            self.assertGreaterEqual(len(qs), 3)
+            for q in qs:
+                self.assertLess(len(q), 200)
+                self.assertTrue(q.endswith("?"), q)
+                self.assertEqual(q.count("?"), 1, q)
+                self.assertIsNone(re.search(r"[.;!]", q), q)
+
+        # Discovery asks each Larkspur persona their domain questions
+        td = tempfile.mkdtemp()
+        old = {k: os.environ.get(k) for k in ["DATA_DIR", "SIMHOURS_WORKDIR", "LEDGER_DIR"]}
+        os.environ["DATA_DIR"] = td
+        os.environ.pop("SIMHOURS_WORKDIR", None)
+        os.environ.pop("LEDGER_DIR", None)
+        s = Store(os.path.join(td, "state.db"))
+        f = Factory(s)
+
+        class FC:
+            def tools(self): return {}
+
+            def call(self, name, args=None, deadline=None):
+                args = args or {}
+                if name == "view":
+                    return {"people": [
+                        {"id": "roisin", "role": "customer care lead", "display_name": "Roisin", "suggested_questions": []},
+                        {"id": "declan", "role": "kitchen operations", "display_name": "Declan", "suggested_questions": []},
+                        {"id": "aoife", "role": "accounts", "display_name": "Aoife", "suggested_questions": []},
+                        {"id": "tomas", "role": "account manager", "display_name": "Tomas", "suggested_questions": []},
+                    ]}
+                if name == "policy_list":
+                    return {"pages": []}
+                if name == "policy_read":
+                    return {"text": ""}
+                if name == "ask_person":
+                    return {"answer": f"Answer for: {args.get('question', '')}"}
+                raise Exception(name)
+
+        answers, _ = f._discover(FC(), "L-1", {"run_id": "R1", "request_text": "build"}, "larkspur-test")
+        try:
+            by_pid = {}
+            for a in answers:
+                by_pid.setdefault(a["persona_id"], []).append(a["question"])
+            self.assertEqual(set(by_pid.keys()), {"roisin", "declan", "aoife", "tomas"})
+            self.assertTrue(any("allergen" in q.lower() for q in by_pid["roisin"]))
+            self.assertTrue(any("irish time" in q.lower() for q in by_pid["declan"]))
+            self.assertTrue(any("approval limit" in q.lower() for q in by_pid["aoife"]))
+            self.assertTrue(any("invoice dispute" in q.lower() for q in by_pid["tomas"]))
+        finally:
+            self._restore(old, td, s)
+
 
 if __name__ == '__main__':
     unittest.main()
