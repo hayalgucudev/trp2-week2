@@ -26,7 +26,7 @@ from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal as D
 
 from . import config, log, stage
-from .intent import classify, classify_ticket, find_order_ref, ticket_domain, words
+from .intent import classify, classify_ticket, find_order_ref, return_intent, ticket_domain, words
 from .policy import Case, Decision, Line, POLICY_V1, Policy, decide, money
 from .world import WorldClient, WorldError, WorldUnavailable
 
@@ -143,6 +143,8 @@ def parse_order(raw: dict) -> dict:
             raw_lines = [raw_lines]
         else:
             raw_lines = vals
+    if not isinstance(raw_lines, list):
+        raw_lines = []
     for i, l in enumerate(raw_lines):
         if not isinstance(l, dict):
             continue
@@ -154,6 +156,8 @@ def parse_order(raw: dict) -> dict:
         parts = first(l, "kit_parts", "parts", "components", default=[]) or []
         if isinstance(parts, dict):
             parts = list(parts.values())
+        if not isinstance(parts, list):
+            parts = []
         kit = []
         for j, p in enumerate(parts):
             if isinstance(p, dict):
@@ -194,8 +198,10 @@ def parse_order(raw: dict) -> dict:
 def ticket_text(t: dict) -> str:
     bits = [str(first(t, "subject", "title", default="")),
             str(first(t, "body", "message", "text", "description", default=""))]
-    for m in first(t, "messages", "comments", default=[]) or []:
-        bits.append(str(first(m, "body", "text", "message", default="")) if isinstance(m, dict) else str(m))
+    msgs = first(t, "messages", "comments", default=[]) or []
+    if isinstance(msgs, list):
+        for m in msgs:
+            bits.append(str(first(m, "body", "text", "message", default="")) if isinstance(m, dict) else str(m))
     return "\n".join(b for b in bits if b)
 
 
@@ -597,7 +603,7 @@ class Desk:
                 if top_text:
                     ticket["text"] = top_text
                 replies = got_u.get("replies") or (raw.get("data", {}).get("response", {}) if isinstance(raw.get("data"), dict) else {}).get("replies")
-                if replies:
+                if isinstance(replies, list):
                     ticket["messages"] = [r for r in replies if isinstance(r, dict)
                                           and str(r.get("author", r.get("from", ""))).lower() in ("customer", "")]
             elif got is not None and not ticket_text(ticket).strip():
@@ -649,6 +655,7 @@ class Desk:
                 or flags.get("wrong_item")
                 or flags.get("missing_parts")
                 or flags.get("wants") in ("refund", "replacement", "credit", "exchange")
+                or return_intent(text)
             )
             if not order.get("lines"):
                 return self._handoff_reason(ctx, tid, th, pol, f"order lines missing for {tid}", [])

@@ -119,6 +119,19 @@ def ticket_domain(text: str) -> str | None:
     return None
 
 
+def return_intent(text: str) -> bool:
+    """Whole-word check for return/refund/replacement/credit intent (for desk has_request guard only)."""
+    t = text or ""
+    if _has(
+        r"\b(returns?|returning|returned|send\s+back|sending\s+back|"
+        r"refunds?|refunded|refunding|money\s+back|exchanges?|replace|replacement|store\s+credit)\b",
+        t,
+    ):
+        return True
+    cleaned = re.sub(r"\bcredit\s+card\b", " ", t, flags=_I)
+    return _has(r"\bcredit\b", cleaned)
+
+
 def is_ambiguous(text: str, flags: dict) -> tuple[bool, str]:
     """Return (True, reason) only when deterministic flags are ambiguous and a model check is warranted."""
     t = text or ""

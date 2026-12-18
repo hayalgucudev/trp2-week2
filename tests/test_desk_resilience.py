@@ -346,6 +346,73 @@ class DeskResilienceAndScoutingTests(unittest.TestCase):
         finally:
             s.db.close()
 
+    def test_get_ticket_non_list_replies_ignored_processes_normally(self):
+        from harness import desk as desk_mod
+
+        def run_with_replies(replies_val, req_id, ticket_id):
+            class _RepW:
+                def __init__(self):
+                    self.refunds = []
+                    self.statuses = []
+
+                def call(self, tool, args=None, deadline=None):
+                    args = args or {}
+                    if tool == "helpdesk_get_ticket":
+                        resp = {
+                            "ticket": {"id": ticket_id, "email": "a@example.com", "order_id": "O-1"},
+                            "text": "Returning the rain jacket from O-1, unused.",
+                        }
+                        if replies_val is not None:
+                            resp["replies"] = replies_val
+                        return {"ok": True, "data": {"status": "ok", "response": resp}}
+                    if tool == "payments_get_order":
+                        return {"order_id": "O-1", "customer": "c1", "delivered_at": "2026-12-10",
+                                "lines": [{"line_id": "L1", "name": "Rain jacket", "paid": 10000}]}
+                    if tool == "helpdesk_customer_returns":
+                        return {"count": 0}
+                    if tool == "payments_refund":
+                        self.refunds.append(args)
+                        return {"ok": True}
+                    if tool == "helpdesk_set_status":
+                        self.statuses.append(args)
+                        return {"ok": True}
+                    return {"ok": True}
+
+            w = _RepW()
+            s, d = self._setup_desk()
+            try:
+                with patch.object(desk_mod, "WorldClient", return_value=w):
+                    res = d.deliver({
+                        "product_id": "p1", "request_id": req_id, "kind": "ticket.created",
+                        "virtual_now": "2026-12-14T10:00:00-05:00", "payload": {"ticket_id": ticket_id},
+                    })
+                return res, w.refunds, w.statuses
+            finally:
+                s.db.close()
+
+        base_res, base_ref, base_st = run_with_replies(None, "rep-none", "TK-REP-0")
+        for idx, bad_replies in enumerate((3, {"count": 3}, "3"), 1):
+            with self.subTest(replies=bad_replies):
+                r, ref, st = run_with_replies(bad_replies, f"rep-bad-{idx}", f"TK-REP-{idx}")
+                self.assertEqual(r["status"], base_res["status"])
+                self.assertEqual(r["summary"], base_res["summary"])
+                self.assertEqual(ref[0]["amount"], base_ref[0]["amount"])
+                self.assertEqual(st[-1]["status"], base_st[-1]["status"])
+                self.assertEqual(st[-1]["status"], "solved")
+
+    def test_return_intent_does_not_alter_classify_and_allows_halden_returns(self):
+        from harness.intent import classify, return_intent
+        for txt in (
+            "Returning the day pack from HO-112, unused.",
+            "Can I send back the trucker hat from HO-133? Don't like the colour.",
+            "Please exchange this jacket.",
+            "Can I get store credit or credit instead?",
+        ):
+            self.assertTrue(return_intent(txt), txt)
+        self.assertIsNone(classify("Returning the day pack from HO-112, unused.")["wants"])
+        self.assertFalse(return_intent("Charge my credit card for next week."))
+        self.assertFalse(return_intent("Can I move my delivery to Thursday?"))
+
 
 if __name__ == "__main__":
     unittest.main()
