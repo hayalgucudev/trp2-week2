@@ -391,7 +391,7 @@ class Factory:
         def norm_ans(a):
             return re.sub(r"\s+", " ", str(a).strip().lower())
 
-        def ask(pid_, key, q, *, record_unasked=False):
+        def ask(pid_, key, q, *, record_unasked=False, source="bank"):
             nonlocal budget
             q = str(q)[:500]
             nq = norm_q(q)
@@ -410,7 +410,7 @@ class Factory:
                     per_person_count[pid_ or key] = per_person_count.get(pid_ or key, 0) + 1
                     answers.append({"persona": key, "persona_id": pid_ or "", "question": q,
                                     "answer": "(not asked: no live world/persona id; default may apply)",
-                                    "evidence_usable": False})
+                                    "evidence_usable": False, "question_source": source})
                 return False
             seen_q.add(sig)
             asked_norm.add(nq)
@@ -422,7 +422,8 @@ class Factory:
                 ans = {"text": f"(no answer: {e})"}
             text = ans.get("answer") or ans.get("text") or ans.get("reply") or str(ans)
             na = norm_ans(text)
-            rec = {"persona": key, "persona_id": pid_, "question": q, "answer": str(text)}
+            rec = {"persona": key, "persona_id": pid_, "question": q, "answer": str(text),
+                   "question_source": source}
             # If two answers are word-for-word identical, record the answer once as evidence;
             # mark the later question as "same answer as before" and do NOT reuse as new evidence.
             if na and na in seen_answer_norm:
@@ -436,13 +437,76 @@ class Factory:
             answers.append(rec)
             return True
 
+        # Optional model-proposed follow-ups. Model only proposes; code validates every question.
+        def model_followups(qinfo):
+            from . import model as model_mod
+            if not model_mod.CLIENT.stage_enabled("discover_questions"):
+                return []
+            if budget <= 0 or time.time() > deadline:
+                return []
+            cfg = model_mod.stage_config("discover_questions")
+            mine = [a for a in answers if (a.get("persona_id") or "") == (qinfo.get("pid") or "")
+                    or (a.get("persona") == qinfo.get("key"))]
+            seen = mine[-12:]
+            evidence = "\n".join(
+                f"Q{len(answers) - len(seen) + i}: {a.get('question','')} -> {a.get('answer','')[:300]}"
+                for i, a in enumerate(seen, 1))
+            system = ("You propose at most two NEW single-topic discovery questions. "
+                      "Return ONLY a JSON array of strings. Each question: one sentence ending with '?', "
+                      "under 200 characters, no broad/list-all or every-rule wording.")
+            prompt = f"Role: {qinfo.get('key')}\nAnswers so far:\n{evidence}\nPropose at most two questions as a JSON array."
+            try:
+                out = model_mod.CLIENT.complete(
+                    system=system, prompt=prompt, model=(cfg.get("model") or None),
+                    provider=(cfg.get("provider") or None), max_tokens=int(cfg.get("max_tokens") or 400),
+                    timeout=int(cfg.get("timeout_s") or 20), stage="discover_questions",
+                    product=pid, run_id=args.get("run_id", ""))
+                raw = out.get("text") or ""
+                data = json.loads(raw)
+                if not isinstance(data, list):
+                    return []
+            except Exception:
+                return []
+            good = []
+            for item in data[:4]:
+                q = str(item).strip() if not isinstance(item, dict) else str(item.get("question") or "").strip()
+                low = q.lower()
+                if not q.endswith("?"):
+                    continue
+                if len(q) >= 200:
+                    continue
+                if "list all" in low or "every rule" in low:
+                    continue
+                if q.count("?") != 1 or re.search(r"[.;!]", q):
+                    continue
+                nq = norm_q(q)
+                if nq in asked_norm:
+                    continue
+                # near-duplicate: high token overlap with any asked question
+                toks = set(re.findall(r"[a-z0-9]+", nq))
+                near = False
+                for prev in asked_norm:
+                    pt = set(re.findall(r"[a-z0-9]+", prev))
+                    if not toks or not pt:
+                        continue
+                    overlap = len(toks & pt) / max(1, len(toks | pt))
+                    if overlap >= 0.7:
+                        near = True
+                        break
+                if near:
+                    continue
+                good.append(q)
+                if len(good) >= 2:
+                    break
+            return good
+
         # Round-robin: ask one question per person per round so budget is shared fairly.
         queues = []
         for person in people:
             key = role_key(person)
             pid_ = person.get("id") or person.get("persona_id") or person.get("person_id")
             qs = list(questions_for_role(key)) + list(person.get("suggested_questions") or [])
-            queues.append({"key": key, "pid": pid_, "qs": qs, "i": 0})
+            queues.append({"key": key, "pid": pid_, "qs": qs, "i": 0, "model_idxs": set()})
         active = True
         while active:
             active = False
@@ -458,7 +522,8 @@ class Factory:
                     q = qinfo["qs"][qinfo["i"]]
                     qinfo["i"] += 1
                     before = len(answers)
-                    ask(qinfo["pid"], qinfo["key"], q, record_unasked=not factory)
+                    src = "model" if (qinfo["i"] - 1) in qinfo.get("model_idxs", set()) else "bank"
+                    ask(qinfo["pid"], qinfo["key"], q, record_unasked=not factory, source=src)
                     if len(answers) != before:
                         asked_one = True
                         active = True
@@ -469,6 +534,18 @@ class Factory:
                 if asked_one:
                     continue
                 # no question asked this round; but person may still have remaining qs (all deduped) - ignore
+            # after a full round, model may propose up to 2 new questions per person (validated below)
+            for qinfo in queues:
+                if budget <= 0 or time.time() > deadline:
+                    break
+                if per_person_count.get(qinfo["pid"] or qinfo["key"], 0) >= per_person_cap:
+                    continue
+                for q in model_followups(qinfo):
+                    qinfo["qs"].append(q)
+                    qinfo["model_idxs"].add(len(qinfo["qs"]) - 1)
+                    log.capture("model_questions_proposed", stage="discover_questions",
+                                persona=qinfo["key"], question=q[:200])
+                    active = True
             # loop continues if any person asked a question this round
             if budget <= 0 or time.time() > deadline:
                 break
@@ -827,6 +904,8 @@ class Factory:
             lines.append(f"## Q{i} ({a.get('persona')} / {a.get('persona_id')})")
             lines.append(f"- Q: {a.get('question')}")
             lines.append(f"- A: {a.get('answer')}")
+            if a.get('question_source') == 'model':
+                lines.append("- source: model-proposed, code-validated")
             if a.get('duplicate_of_q'):
                 lines.append(f"- note: same answer as before (duplicate of Q{a.get('duplicate_of_q')}; not used as new evidence)")
             lines.append("")
