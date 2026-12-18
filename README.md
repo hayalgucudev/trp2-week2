@@ -1,4 +1,4 @@
-# Halden Harness (Week 2 Final)
+﻿# Halden Harness (Week 2 Final)
 
 A self-contained software-factory delivery harness implementing Factory contract v1:
 HTTPS front door, client discovery into an evidence-backed mold, isolated product repos,
@@ -39,6 +39,16 @@ py -m harness export
 py tools/make_records.py
 ```
 
+## After a run
+After a Sim Hours run (container halden-final running with -v "${PWD}\data:/app/data" and DATA_DIR=/app/data), copy the harness records out of the container and regenerate the evidence files:
+`powershell
+# 1) Copy ledger/conversations/deliveries/products from the running container into the repo (no secrets/store/capture)
+powershell -ExecutionPolicy Bypass -File .\tools\collect_run.ps1
+# 2) (collect_run.ps1 runs this) Regenerate RELEASES.md / RESULTS.md / CLAIMS.md from the copied records
+py tools/make_records.py
+# 3) Review what changed, then commit evidence
+git status --short
+`
 ## Registered Harnesses and Models
 - **Harnesses** (reported by `describe` in `harness/server.py`):
   - `policy-engine` (`harness/policy.py`, `harness/desk.py`): mold-driven deterministic decision and execution engine
@@ -58,13 +68,13 @@ py tools/make_records.py
 | `harness/server.py` | Front door: Standard Webhooks / HMAC auth, MCP JSON-RPC + plain JSON, `/webhook` |
 | `harness/factory.py` | Discovery -> mold -> issue -> product repo build -> hidden gate -> atomic deploy/change |
 | `harness/desk.py` | Versioned delivery router, `deliveries/<run_id>.jsonl`, idempotent writes, approval polling |
-| `harness/policy.py` | Mold-driven `Policy.from_dict`, deterministic rules `R1`–`R12`, safe `hand_to_person` fallback |
+| `harness/policy.py` | Mold-driven `Policy.from_dict`, deterministic rules `R1`â€“`R12`, safe `hand_to_person` fallback |
 | `harness/intent.py` | Customer text -> yes/no flags only (injection text treated as data) |
 | `harness/world.py` | MCP world client with retry/backoff, outage envelope detection, argument adapter |
 | `harness/store.py` | SQLite WAL store + `atomic_switch` |
 | `harness/stage.py` | Append-only `ledger/ledger.jsonl` (`stage` vs `model_call`) and `export` |
 | `harness/model.py` | Anthropic-compatible client with `pricing.json` budget guard |
-| `checks/gate.py` | Hidden checks (`R1`–`R12`, >=3 money inputs, regression, red-team, planted bugs) -> `ledger/gate.jsonl` |
+| `checks/gate.py` | Hidden checks (`R1`â€“`R12`, >=3 money inputs, regression, red-team, planted bugs) -> `ledger/gate.jsonl` |
 | `tools/make_records.py` | Generates `RELEASES.md`, `RESULTS.md`, `CLAIMS.md` with `git cat-file -e` and total assertions |
 | `tools/audit.py`, `tools/replay.py`, `tools/selfcheck.py` | Capture log audit, offline replay, and public endpoint signature check |
 | `DESIGN.md`, `CLAIMS.md`, `RELEASES.md`, `RESULTS.md` | Architecture, verified claims/gaps, releases, and measured results |
