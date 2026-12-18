@@ -20,6 +20,7 @@ Every claim below cites its backing file in this repository. Anything unmeasured
 - **Pricing rows with null / unmeasured cost**: `pricing.json` covers base input/output rates for listed Anthropic models (`claude-sonnet-4-5` is marked retired on the provider page). Cache-write, cache-hit, batch, fast-mode, long-context, data-residency, and unlisted-model costs are **not measured** (`cost_usd: null`).
 - **LLM coding-agent builder**: the current `build` stage deterministically generates `mold.json`, `MOLD.md`, `app.py`, and `issues/issue-*.md` in code without invoking an external LLM coding agent (`harness/factory.py`).
 - **Scheduled jobs (`schedule.*`)**: `Desk._process` accepts non-ticket `schedule.*` deliveries and returns `handled` as a no-op (`harness/desk.py`).
+- **Unmodeled discovery rules (not a live-traffic claim)**: unmodeled_rules are recorded in the mold (mold.json/MOLD.md) with conversation evidence, and decide() hands off to a person when Case.unmodeled_rule is set. Nothing in desk.py sets Case.unmodeled_rule from live ticket text yet, so this does **not** protect live traffic (recorded evidence/gap only).
 - **Pre-Friday live scenario evidence**: Friday's Sim Hours scenario has not opened yet (opens Fri 18 Dec 06:00 UTC), so `RELEASES.md` and `RESULTS.md` have zero live Friday run entries until a real run completes and `python -m harness export` is run.
 
 ## Note to Client: What You Need to Trust This Harness

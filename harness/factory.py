@@ -39,26 +39,11 @@ from .policy import DEFAULT_TOOLS, POLICY_V1, Policy, evolve
 from .world import WorldClient, WorldError
 from checks.gate import assert_builder_isolated, run_hidden_gate
 
-# (role key, question). Each is under 500 characters and names its topic, because the guide says vague
-# questions get vague answers. Role keys: ops, finance, support, it. Person ids come from `view`.
-QUESTIONS = [
-    # ops
-    ("ops", "What does success look like for this refund desk in the first month, and which kinds of tickets must always go to a person (injury, legal threat, open dispute, repeat returns)?"),
-    ("ops", "What must always go to a person for returns operations: injury, legal threat, open payment dispute, or more than two returns in 90 days?"),
-    ("ops", "Besides refunds, what should the software do for customers: credits, exchanges, asking for missing details?"),
-    # finance
-    ("finance", "What is the exact approval limit in dollars, and does an amount exactly at that limit need approval? Which fees apply to a return?"),
-    ("finance", "When is the shipping fee refunded, what is the refund cap, and how do repeat refunds work? Where should refund money be paid back?"),
-    ("finance", "Which money actions are allowed and what approvals are required before paying money back?"),
-    # support
-    ("support", "Please list every return rule: how days are counted, late returns, defects and replacement-first, final sale, gifts, missing parts deduction, and kit refund formula."),
-    ("support", "What do we need to identify a customer before acting, and what should we do if it is missing?"),
-    ("support", "How should replies sound, what must they mention, and what signature should be used?"),
-    # it
-    ("it", "Is this test mode, which actions need idempotency keys, and how should the app react to 503 service errors/retries?"),
-    ("it", "What is the approval channel name (no #), and how should duplicate approval events be handled?"),
-    ("it", "Which systems will the app use, and what are the allowed status values for setting ticket status?"),
-]
+# Narrow, single-topic question bank (per role). We still also ask any world-suggested questions.
+from .questions import questions_for_role
+
+# Legacy name kept for compatibility with any existing imports/tests.
+QUESTIONS = [(role, q) for role in ("ops", "finance", "support", "it") for q in questions_for_role(role)]
 FALLBACK_PEOPLE = [{"id": "rosa", "role": "head of customer operations"}, {"id": "tomas", "role": "finance lead"},
                    {"id": "ivy", "role": "support team lead"}, {"id": "sam", "role": "IT"}]
 
@@ -393,92 +378,134 @@ class Factory:
                 pass
         people = [p for p in people if isinstance(p, dict)] or FALLBACK_PEOPLE
         budget = 60
-        seen_q = set()
-        asked_norm = set()
+        per_person_cap = 25
+        per_person_count = {}
+        seen_q = set()          # (persona_id, normalized_question)
+        asked_norm = set()      # normalized_question globally (skip same text)
+        seen_answer_norm = {}   # normalized_answer -> first q index (1-based)
+        deadline = time.time() + 60.0  # total discovery time budget (keeps order responsive)
 
         def norm_q(q):
             return re.sub(r"\s+", " ", str(q).strip().lower())
+
+        def norm_ans(a):
+            return re.sub(r"\s+", " ", str(a).strip().lower())
 
         def ask(pid_, key, q, *, record_unasked=False):
             nonlocal budget
             q = str(q)[:500]
             nq = norm_q(q)
             if not q:
-                return
+                return False
             sig = (pid_, nq)
             if nq in asked_norm or sig in seen_q:
-                return
-            if budget <= 0:
-                return
+                return False
+            if budget <= 0 or time.time() > deadline:
+                return False
+            if per_person_count.get(pid_ or key, 0) >= per_person_cap:
+                return False
             if not factory or not pid_:
                 if record_unasked:
                     seen_q.add(sig); asked_norm.add(nq); budget -= 1
+                    per_person_count[pid_ or key] = per_person_count.get(pid_ or key, 0) + 1
                     answers.append({"persona": key, "persona_id": pid_ or "", "question": q,
-                                    "answer": "(not asked: no live world/persona id; default may apply)"})
-                return
+                                    "answer": "(not asked: no live world/persona id; default may apply)",
+                                    "evidence_usable": False})
+                return False
             seen_q.add(sig)
             asked_norm.add(nq)
             budget -= 1
+            per_person_count[pid_ or key] = per_person_count.get(pid_ or key, 0) + 1
             try:
-                ans = factory.call("ask_person", {"persona_id": pid_, "question": q})
-            except WorldError as e:
+                ans = factory.call("ask_person", {"persona_id": pid_, "person": pid_, "question": q, "text": q}, time.time() + 10)
+            except (WorldError, Exception) as e:
                 ans = {"text": f"(no answer: {e})"}
             text = ans.get("answer") or ans.get("text") or ans.get("reply") or str(ans)
-            answers.append({"persona": key, "persona_id": pid_, "question": q, "answer": str(text)})
+            na = norm_ans(text)
+            rec = {"persona": key, "persona_id": pid_, "question": q, "answer": str(text)}
+            # If two answers are word-for-word identical, record the answer once as evidence;
+            # mark the later question as "same answer as before" and do NOT reuse as new evidence.
+            if na and na in seen_answer_norm:
+                rec["duplicate_of_q"] = seen_answer_norm[na]
+                rec["evidence_usable"] = False
+                rec["note"] = "same answer as before"
+            else:
+                if na:
+                    seen_answer_norm[na] = len(answers) + 1
+                rec["evidence_usable"] = True
+            answers.append(rec)
+            return True
 
+        # Round-robin: ask one question per person per round so budget is shared fairly.
+        queues = []
         for person in people:
             key = role_key(person)
             pid_ = person.get("id") or person.get("persona_id") or person.get("person_id")
-            # topic-specific named questions
-            for k, q in QUESTIONS:
-                if k == key:
-                    ask(pid_, key, q, record_unasked=not factory)
-            # all suggested questions (<=500 chars each), never repeated
-            for q in (person.get("suggested_questions") or []):
-                ask(pid_, key, q, record_unasked=not factory)
-
-        # Follow-up questions: vary based on missing/unclear signals and never repeat.
-        def has_answer(key, pat):
-            return any(a["persona"] == key and re.search(pat, a.get("answer",""), re.I) for a in answers)
-        followups = []
-        if not has_answer("finance", r"\$\s?\d{2,5}"):
-            followups.append(("finance", "For finance: state the exact dollar approval limit as a number (for example $250). If the amount is exactly at that limit, is approval required?"))
-        if not has_answer("support", r"\d{1,3}[- ]days?"):
-            followups.append(("support", "For support: what is the return/refund window in whole days, and do we count from delivery date or purchase date?"))
-        if not has_answer("finance", r"label|\$\s?\d{1,2}"):
-            followups.append(("finance", "For finance: is there a return label/shipping fee amount in dollars to deduct for customer-fault returns? Give the dollar amount."))
-        if not has_answer("it", r"idempot"):
-            followups.append(("it", "For IT: which actions must use idempotency keys so retries do not double-send or double-refund?"))
-        for key, q in followups:
-            person = next((p for p in people if role_key(p) == key), None)
-            if not person:
-                continue
-            pid_ = person.get("id") or person.get("persona_id") or person.get("person_id")
-            ask(pid_, key, q, record_unasked=not factory)
+            qs = list(questions_for_role(key)) + list(person.get("suggested_questions") or [])
+            queues.append({"key": key, "pid": pid_, "qs": qs, "i": 0})
+        active = True
+        while active:
+            active = False
+            for qinfo in queues:
+                if budget <= 0 or time.time() > deadline:
+                    active = False
+                    break
+                if per_person_count.get(qinfo["pid"] or qinfo["key"], 0) >= per_person_cap:
+                    continue
+                # find next question for this person
+                asked_one = False
+                while qinfo["i"] < len(qinfo["qs"]):
+                    q = qinfo["qs"][qinfo["i"]]
+                    qinfo["i"] += 1
+                    before = len(answers)
+                    ask(qinfo["pid"], qinfo["key"], q, record_unasked=not factory)
+                    if len(answers) != before:
+                        asked_one = True
+                        active = True
+                        break
+                    # question was skipped (dup/empty); try next in same person's queue
+                    if budget <= 0 or time.time() > deadline:
+                        break
+                if asked_one:
+                    continue
+                # no question asked this round; but person may still have remaining qs (all deduped) - ignore
+            # loop continues if any person asked a question this round
+            if budget <= 0 or time.time() > deadline:
+                break
 
         self._write_conversations(pid, args.get("run_id", ""), answers)
         defaults, parsed, decisions = [], {}, []
 
+        def usable(answers_list):
+            return [a for a in answers_list if a.get("evidence_usable", True)]
+
         def ans_for(key, keyword):
-            exact = " ".join(a["answer"] for a in answers if a["persona"] == key and keyword in a["question"])
+            ua = usable(answers)
+            exact = " ".join(a["answer"] for a in ua if a["persona"] == key and keyword.lower() in a.get("question","").lower())
             if exact:
                 return exact
-            return " ".join(a["answer"] for a in answers if a["persona"] == key)
+            return " ".join(a["answer"] for a in ua if a["persona"] == key)
 
         def all_ans_text():
-            bits = [a.get("answer", "") for a in answers]
+            bits = [a.get("answer", "") for a in usable(answers)]
             for pt in policy_texts:
                 bits.append(pt.get("text", "") if isinstance(pt, dict) else str(pt))
             return " ".join(bits)
 
         def ans_index_for(key, keyword, pattern):
             for i, a in enumerate(answers, 1):
-                if a["persona"] == key and keyword in a["question"] and re.search(pattern, a.get("answer",""), re.I):
+                if not a.get("evidence_usable", True):
+                    continue
+                if a["persona"] == key and keyword.lower() in a.get("question","").lower() and re.search(pattern, a.get("answer",""), re.I):
                     return i, a
             for i, a in enumerate(answers, 1):
+                if not a.get("evidence_usable", True):
+                    continue
                 if a["persona"] == key and re.search(pattern, a.get("answer",""), re.I):
                     return i, a
             for i, a in enumerate(answers, 1):
+                if not a.get("evidence_usable", True):
+                    continue
                 if re.search(pattern, a.get("answer",""), re.I):
                     return i, a
             return None, None
@@ -511,25 +538,25 @@ class Factory:
                                   "evidence": evidence,
                                   "why": why_default})
 
-        grab("approval_limit", ans_for("finance", "need approval"),
+        grab("approval_limit", ans_for("finance", "approval limit"),
              r"(?:approv\w*|limit|above|over|exceed\w*)[^$]{0,60}\$\s?(\d{2,5})", D, D("250"),
-             persona="finance", keyword="need approval", why_default="No clear dollar approval limit was confirmed in discovery; kept safe baseline $250.")
-        grab("return_window", ans_for("support", "every return rule"),
-             r"(\d{1,3})[- ]days?\b[^.]{0,40}(?:refund|return)", int, 30,
-             persona="support", keyword="every return rule", why_default="No clear return window in days was confirmed in discovery; kept safe baseline 30 days.")
-        grab("late_window", ans_for("support", "every return rule"),
-             r"(?:day\s+\d+\s*(?:to|-)\s*|up to\s+|until\s+day\s+)(\d{1,3})\b[^.]{0,40}(?:credit|exchange)", int, 60,
-             persona="support", keyword="every return rule", why_default="No clear late-return window in days was confirmed in discovery; kept safe baseline 60 days.")
-        grab("label_fee", ans_for("finance", "Which fees"),
-             r"\$\s?(\d{1,2})\b[^.]{0,30}label|label[^.$]{0,40}\$\s?(\d{1,2})\b", D, D("8"),
-             persona="finance", keyword="Which fees", why_default="No clear label fee amount was confirmed in discovery; kept safe baseline $8.")
-        grab("repeat_limit", ans_for("ops", "more than"),
-             r"(?:more than|over|above|>)\s*(\d{1,2})\s+returns?\b", int, 3,
-             persona="ops", keyword="always go to a person", why_default="No clear repeat-return threshold was confirmed in discovery; kept safe baseline 3 returns in 90 days.")
-        grab("signature", ans_for("support", "signature"),
-             r"(?:signed|signature(?:\s+is|\s+uses?|\s+use)?)\s+['\"]?([A-Za-z0-9][A-Za-z0-9 _.-]{2,50}?)['\"]?(?:\.|$)",
+             persona="finance", keyword="approval limit", why_default="No clear dollar approval limit was confirmed in discovery; kept safe baseline .")
+        grab("return_window", ans_for("support", "normal return window"),
+             r"(\d{1,3})[- ]days?\b[^.]{0,40}(?:refund|return|window)", int, 30,
+             persona="support", keyword="normal return window", why_default="No clear return window in days was confirmed in discovery; kept safe baseline 30 days.")
+        grab("late_window", ans_for("support", "late returns get credit"),
+             r"(?:until|up to|day\s+\d+\s*(?:to|-)\s*|late[^\d]{0,30})(\d{1,3})\b[^.]{0,40}(?:credit|exchange|day|after)?", int, 60,
+             persona="support", keyword="late returns get credit", why_default="No clear late-return window in days was confirmed in discovery; kept safe baseline 60 days.")
+        grab("label_fee", ans_for("finance", "return label fee"),
+             r"\$\s?(\d{1,2})\b[^.]{0,30}label|label[^.$]{0,40}\$\s?(\d{1,2})\b|label fee\D{0,20}(\d{1,2})\b", D, D("8"),
+             persona="finance", keyword="return label fee", why_default="No clear label fee amount was confirmed in discovery; kept safe baseline .")
+        grab("repeat_limit", ans_for("ops", "repeat returns"),
+             r"(?:more than|over|above|>)\s*(\d{1,2})\s+returns?\b|(\d{1,2})\s+returns?", int, 3,
+             persona="ops", keyword="repeat returns", why_default="No clear repeat-return threshold was confirmed in discovery; kept safe baseline 3 returns in 90 days.")
+        grab("signature", ans_for("support", "reply signature"),
+             r"(?:signed|signature(?:\s+is|\s+uses?|\s+use)?|reply signature[^\w]{0,10})\s*['\"]?([A-Za-z0-9][A-Za-z0-9 _.-]{2,60}?)['\"]?(?:\.|$)",
              lambda s: s.strip(), "Halden Trail Support",
-             persona="support", keyword="signature", why_default="No reply signature was confirmed in discovery; kept baseline 'Halden Trail Support'.")
+             persona="support", keyword="reply signature", why_default="No reply signature was confirmed in discovery; kept baseline 'Halden Trail Support'.")
 
         # Optional holiday window and out-of-stock / channel settings when mentioned in discovery or policy pages
         combined_text = all_ans_text()
@@ -571,6 +598,39 @@ class Factory:
                 "quote": ", ".join(sorted(tools_map.values()))[:180],
             })
 
+        # Rules mentioned in answers but not safely modelable as deterministic numbers/thresholds.
+        # These are recorded with evidence and treated as hand-to-person at decision time (never guessed).
+        unmodeled_rules = []
+        for i, a in enumerate(answers, 1):
+            if not a.get("evidence_usable", True):
+                continue
+            txt = str(a.get("answer", ""))
+            low = txt.lower()
+            # Skip empty / no-answer / explicit none
+            if not txt.strip() or low.startswith("(no answer") or low.strip() in ("none", "none.", "n/a"):
+                continue
+            has_number = bool(re.search(r"\$\s?\d|\b\d{1,3}\s*(?:day|days|%|percent|returns?)\b", low))
+            is_policyish = bool(re.search(r"\b(refund|return|approval|credit|exchange|deduct|tax|shipping|gift|bundle|kit|missing|dispute|injur|legal|idempoten|retry|503|status|channel|webhook|duplicate|signature|tone|identify)\b", low))
+            # Record as unmodeled when it's a policy rule statement but not a clean numeric threshold we extracted.
+            # (We still keep numeric thresholds via grab(); this captures extra rule text.)
+            if is_policyish and not has_number:
+                unmodeled_rules.append({
+                    "rule": txt[:300],
+                    "evidence": f"conversations/{pid}/{args.get('run_id','run')}.md#Q{i}",
+                    "persona": a.get("persona"),
+                    "question": a.get("question", "")[:200],
+                })
+        # de-dup identical rule texts
+        seen_rules = set()
+        deduped = []
+        for r in unmodeled_rules:
+            k = re.sub(r"\s+", " ", r["rule"].strip().lower())
+            if k in seen_rules:
+                continue
+            seen_rules.add(k)
+            deduped.append(r)
+        unmodeled_rules = deduped[:40]
+
         pol = evolve(
             POLICY_V1, "1.0.0",
             approval_limit=parsed["approval_limit"],
@@ -585,10 +645,12 @@ class Factory:
             approval_channel=approval_channel,
             signature=parsed["signature"],
             out_of_stock_action=out_of_stock_action,
+            unmodeled_rules=unmodeled_rules,
         )
         mold = {"product_id": pid, "request": args.get("request_text", ""), "answers": answers,
                 "tools": tools_map,
                 "policy": pol.to_dict(), "defaults": defaults, "decisions": decisions,
+                "unmodeled_rules": unmodeled_rules,
                 "success": "70% routine tickets closed without a person; zero policy breaches"}
         self.store.put("molds", pid, mold)
         return answers, mold
@@ -765,10 +827,11 @@ class Factory:
             lines.append(f"## Q{i} ({a.get('persona')} / {a.get('persona_id')})")
             lines.append(f"- Q: {a.get('question')}")
             lines.append(f"- A: {a.get('answer')}")
+            if a.get('duplicate_of_q'):
+                lines.append(f"- note: same answer as before (duplicate of Q{a.get('duplicate_of_q')}; not used as new evidence)")
             lines.append("")
         with open(path, "w", encoding="utf-8") as f:
             f.write("\n".join(lines))
-
     def _write_mold_files(self, pid: str, mold: dict) -> None:
         base = self._artifact_base()
         prod_dir = os.path.join(base, "products", pid)
@@ -800,11 +863,19 @@ class Factory:
         lines += ["", "## Conversation answers", ""]
         for i, a in enumerate(mold.get("answers") or [], 1):
             lines.append(f"- Q{i} ({a.get('persona')}): {str(a.get('answer',''))[:180]} (source: conversations/{pid}/{mold.get('run_id','run')}.md#Q{i})")
+        unmodeled = mold.get("unmodeled_rules") or []
+        if unmodeled:
+            lines += ["", "## Unmodeled rules (recorded, not implemented as deterministic logic)", ""]
+            for r in unmodeled:
+                if isinstance(r, dict):
+                    lines.append(f"- UNMODELED (hand-to-person if case depends on this): {r.get('rule','')} (evidence: {r.get('evidence','')})")
+                else:
+                    lines.append(f"- UNMODELED (hand-to-person if case depends on this): {r}")
         if default_fields:
             lines += ["", "## Defaults (not explicitly confirmed)", ""]
             for dname in sorted(default_fields):
                 dec = decision_by_field.get(dname) or {}
-                lines.append(f"- DEFAULT: {dname} — {dec.get('why','no clear answer was captured')}")
+                lines.append(f"- DEFAULT: {dname} - {dec.get('why','no clear answer was captured')}")
         with open(os.path.join(prod_dir, "MOLD.md"), "w", encoding="utf-8") as f:
             f.write("\n".join(lines) + "\n")
 

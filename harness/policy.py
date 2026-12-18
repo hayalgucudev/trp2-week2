@@ -66,6 +66,7 @@ class Policy:
     approval_channel: str = "refund-approvals"
     signature: str = "Halden Trail Support"
     out_of_stock_action: str = "refund"
+    unmodeled_rules: list = field(default_factory=list)  # discovered rules we cannot safely model as numbers
 
     def tool(self, role: str) -> str:
         """Resolve a semantic role (e.g. 'refund') to the mold's tool name."""
@@ -90,6 +91,7 @@ class Policy:
             "approval_channel": self.approval_channel,
             "signature": self.signature,
             "out_of_stock_action": self.out_of_stock_action,
+            "unmodeled_rules": list(self.unmodeled_rules or []),
         }
 
     @staticmethod
@@ -123,6 +125,7 @@ class Policy:
             approval_channel=str(d.get("approval_channel") or "refund-approvals"),
             signature=str(d.get("signature") or "Halden Trail Support"),
             out_of_stock_action=str(d.get("out_of_stock_action") or "refund"),
+            unmodeled_rules=list(d.get("unmodeled_rules") or []),
         )
 
 
@@ -161,6 +164,7 @@ class Case:
     # progress of the defect path: None -> try replacement first
     replacement_status: Optional[str] = None  # None | 'out_of_stock' | 'declined'
     unknown_situation: bool = False
+    unmodeled_rule: str = ""                # when a case depends on a discovered-but-unmodeled rule
 
 
 @dataclass
@@ -224,6 +228,9 @@ def decide(case: Case, pol: Policy) -> Decision:
     # Safe default: any unrecognized situation goes to a person.
     if case.unknown_situation or case.wants not in (None, "refund", "credit", "exchange"):
         return Decision("hand_to_person", ["R11"], detail="unrecognized situation", days=days, window=window)
+    # Discovered rule we cannot safely model as deterministic numbers: hand to person, never guess.
+    if case.unmodeled_rule:
+        return Decision("hand_to_person", ["R11"], detail=f"unmodeled rule: {case.unmodeled_rule}"[:200], days=days, window=window)
 
     # R11: some things must go to a human, no refund decision at all.
     if case.injury or case.legal or case.open_dispute or case.recent_returns > pol.repeat_limit:

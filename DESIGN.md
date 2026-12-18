@@ -35,3 +35,7 @@ When `submit_order(kind="new_product")` arrives, it returns `accepted: true` imm
 2. `versions:<pid>` stores `1.1.0` with `status="staging"` beside `1.0.0` (`status="live"`), so `1.0.0` continues serving all incoming traffic without interruption.
 3. The hidden gate (`run_hidden_gate`) and a decision health check run against `1.1.0`.
 4. `Store.atomic_switch` promotes `1.1.0` to `status="live"` (with `effective_at=virtual_now`) and updates `products.live_version` in a single SQLite transaction, followed by `report_change_live`. Earlier tickets and parked approvals retain `1.0.0` amounts; tickets at or after `effective_at` route to `1.1.0`.
+
+
+## Known limits / not measured (explicit)
+- **Unmodeled discovery rules (not a live-traffic claim):** unmodeled_rules are recorded in the mold (mold.json/MOLD.md) with conversation evidence, and decide() hands off to a person when Case.unmodeled_rule is set. Nothing in desk.py sets Case.unmodeled_rule from live ticket text yet, so this does **not** protect live traffic (evidence/gap recording only).
