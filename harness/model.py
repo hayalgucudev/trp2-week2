@@ -138,8 +138,13 @@ class ModelClient:
         if "error" in row and row["error"]:
             row["error"] = _redact(str(row["error"]))
         with self._lock:
+            line = json.dumps(row, ensure_ascii=True) + "\n"
             with open(self._ledger_path(), "a", encoding="utf-8") as f:
-                f.write(json.dumps(row, ensure_ascii=True) + "\n")
+                f.write(line)
+            stage_path = stage.ledger_path()
+            if os.path.abspath(stage_path) != os.path.abspath(self._ledger_path()):
+                with open(stage_path, "a", encoding="utf-8") as f:
+                    f.write(line)
 
     def spent(self) -> float:
         with self._lock:

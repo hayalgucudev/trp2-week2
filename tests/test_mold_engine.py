@@ -208,6 +208,43 @@ class MoldEngineTests(unittest.TestCase):
         finally:
             store.db.close()
 
+    def test_customer_returns_uses_mold_repeat_lookback_days(self):
+        store = Store(os.path.join(self.tmp, "lb.db"))
+        try:
+            pol = Policy(version="1.0.0")
+            store.put("products", "p-60", {
+                "product_id": "p-60", "run_id": "R1", "live_version": "1.0.0",
+                "world": {"mcp_url": "http://x", "app_token": "t60"},
+                "mold": {"repeat_lookback_days": 60},
+            })
+            store.put("versions:p-60", "1.0.0", {"policy": pol.to_dict(), "effective_at": None, "status": "live"})
+            store.put("products", "p-def", {
+                "product_id": "p-def", "run_id": "R1", "live_version": "1.0.0",
+                "world": {"mcp_url": "http://x", "app_token": "t90"},
+            })
+            store.put("versions:p-def", "1.0.0", {"policy": pol.to_dict(), "effective_at": None, "status": "live"})
+
+            w60 = FakeCustomToolWorld("helpdesk_get_ticket", "payments_get_order", "helpdesk_customer_returns",
+                                      "payments_refund", "helpdesk_reply", "helpdesk_note", "helpdesk_set_status")
+            w90 = FakeCustomToolWorld("helpdesk_get_ticket", "payments_get_order", "helpdesk_customer_returns",
+                                      "payments_refund", "helpdesk_reply", "helpdesk_note", "helpdesk_set_status")
+            desk = Desk(store)
+            from harness import desk as deskmod
+            with patch.object(deskmod, "WorldClient", side_effect=lambda url, tok, label="w": (w60 if tok == "t60" else w90)):
+                desk.deliver({"product_id": "p-60", "request_id": "req-60", "kind": "ticket.created",
+                              "virtual_now": "2026-12-14T10:00:00-05:00", "payload": {"ticket_id": "TK-1"}})
+                desk.deliver({"product_id": "p-def", "request_id": "req-90", "kind": "ticket.created",
+                              "virtual_now": "2026-12-14T10:00:00-05:00", "payload": {"ticket_id": "TK-1"}})
+
+            ret60 = [args for tool, args in w60.calls if tool == "helpdesk_customer_returns"]
+            ret90 = [args for tool, args in w90.calls if tool == "helpdesk_customer_returns"]
+            self.assertEqual(len(ret60), 1)
+            self.assertEqual(ret60[0]["days"], 60)
+            self.assertEqual(len(ret90), 1)
+            self.assertEqual(ret90[0]["days"], 90)
+        finally:
+            store.db.close()
+
 
 if __name__ == "__main__":
     unittest.main()

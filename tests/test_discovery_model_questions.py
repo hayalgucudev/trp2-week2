@@ -183,5 +183,44 @@ class DiscoveryModelQuestionsTests(unittest.TestCase):
         self.assertFalse(any(a.get('question_source') == 'model' for a in failed))
 
 
+
+    def test_timed_out_model_attempts_respect_total_and_per_person_caps(self):
+        from harness.store import Store
+        from harness.factory import Factory
+        from harness import model as model_mod
+        from unittest.mock import patch
+        cfg = {"enabled": True, "provider": "openai", "model": "fake-model",
+               "max_tokens": 400, "timeout_s": 1}
+        os.environ['HARNESS_MODEL_BASE_URL'] = 'http://127.0.0.1:9'
+        os.environ['HARNESS_MODEL_FORMAT'] = 'openai'
+        class FC:
+            def tools(self): return {}
+            def call(self, name, args=None, deadline=None):
+                args = args or {}
+                if name == "view":
+                    return {"people": [
+                        {"id": "p1", "role": "finance lead", "display_name": "T", "suggested_questions": []},
+                        {"id": "p2", "role": "support team lead", "display_name": "I", "suggested_questions": []},
+                        {"id": "p3", "role": "IT", "display_name": "S", "suggested_questions": []},
+                        {"id": "p4", "role": "head of customer operations", "display_name": "R", "suggested_questions": []},
+                    ]}
+                if name == "policy_list": return {"pages": []}
+                if name == "policy_read": return {"text": ""}
+                if name == "ask_person": return {"answer": "Yes."}
+                raise Exception(name)
+        with patch.object(model_mod, "stage_config", side_effect=lambda n: cfg if n == "discover_questions" else {"enabled": False, "provider": "openai", "model": "", "max_tokens": 300, "timeout_s": 5}):
+            with patch.object(model_mod.CLIENT, "complete", side_effect=TimeoutError("timed out")) as m:
+                f = Factory(Store(os.path.join(self.td, "state.db")))
+                f._discover(FC(), "CC-1", {"run_id": "R1", "request_text": "build"}, "halden-timeout-caps")
+        # Every attempt counts, even when it times out: at most 6 in total, at most 2 per person.
+        self.assertGreaterEqual(m.call_count, 1)  # guard: the test must really exercise the model path
+        self.assertLessEqual(m.call_count, 6)
+        per_role = {}
+        for c in m.call_args_list:
+            role = str(c.kwargs.get("prompt", "")).split("\n", 1)[0]
+            per_role[role] = per_role.get(role, 0) + 1
+        for role, n in per_role.items():
+            self.assertLessEqual(n, 2, f"{role} had {n} model attempts, capped at 2")
+
 if __name__ == '__main__':
     unittest.main()

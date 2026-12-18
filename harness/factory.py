@@ -48,6 +48,194 @@ FALLBACK_PEOPLE = [{"id": "rosa", "role": "head of customer operations"}, {"id":
                    {"id": "ivy", "role": "support team lead"}, {"id": "sam", "role": "IT"}]
 
 
+def _extract_json_payload(raw: str):
+    """Parse JSON array/object from model output, tolerating markdown fences/prose."""
+    txt = (raw or "").strip()
+    txt = txt.replace("```json", "```").replace("```JSON", "```")
+    if txt.startswith("```"):
+        txt = txt[3:]
+    if txt.endswith("```"):
+        txt = txt[:-3]
+    txt = txt.strip()
+    try:
+        return json.loads(txt)
+    except Exception:
+        pass
+    first_arr, last_arr = txt.find("["), txt.rfind("]")
+    first_obj, last_obj = txt.find("{"), txt.rfind("}")
+    candidates = []
+    if first_arr >= 0 and last_arr > first_arr:
+        candidates.append((first_arr, txt[first_arr:last_arr + 1]))
+    if first_obj >= 0 and last_obj > first_obj:
+        candidates.append((first_obj, txt[first_obj:last_obj + 1]))
+    candidates.sort(key=lambda x: x[0])
+    for _, sub in candidates:
+        try:
+            return json.loads(sub)
+        except Exception:
+            continue
+    return None
+
+
+_MOLD_FIELD_ALIASES = {
+    "approval_limit": ("approval_limit", "decimal"),
+    "label_fee": ("label_fee", "decimal"),
+    "return_window": ("return_window", "int"),
+    "return_window_days": ("return_window", "int"),
+    "late_window": ("late_window", "int"),
+    "credit_window": ("late_window", "int"),
+    "credit_window_days": ("late_window", "int"),
+    "repeat_limit": ("repeat_limit", "int"),
+    "repeat_return_limit": ("repeat_limit", "int"),
+    "repeat_lookback_days": ("repeat_lookback_days", "int"),
+    "lookback_days": ("repeat_lookback_days", "int"),
+    "deduction_percent": ("missing_parts_rate", "percent"),
+    "missing_parts_rate": ("missing_parts_rate", "percent"),
+    "approval_channel": ("approval_channel", "channel"),
+    "approval_channel_name": ("approval_channel", "channel"),
+    "signature": ("signature", "text"),
+}
+
+
+def _number_in_text(num_s: str, text: str) -> bool:
+    if re.search(rf"(?<![\d.]){re.escape(num_s)}(?!\d|\.\d)", text):
+        return True
+    if "." not in num_s and re.search(rf"(?<![\d.]){re.escape(num_s)}\.00(?!\d)", text):
+        return True
+    return False
+
+
+def _propose_and_verify_mold(answers: list[dict], pid: str, run_id: str) -> dict[str, dict]:
+    """Ask mold_extract model for mold proposals and verify every proposal against answer evidence."""
+    from . import model as model_mod
+    if not model_mod.CLIENT.stage_enabled("mold_extract"):
+        return {}
+    conv_lines = []
+    for i, a in enumerate(answers, 1):
+        if not a.get("evidence_usable", True):
+            continue
+        ans = str(a.get("answer") or "")
+        if not ans.strip() or ans.lower().startswith("(no answer"):
+            continue
+        conv_lines.append(f"#Q{i} ({a.get('persona', '')}): Q: {a.get('question', '')} | A: {ans[:400]}")
+    if not conv_lines:
+        return {}
+    cfg = model_mod.stage_config("mold_extract")
+    system = (
+        "Extract policy fields ONLY from the conversation below. Return ONLY a JSON array of objects "
+        '{"field": ..., "value": ..., "evidence_qn": "#Qn"} for these fields only: '
+        "approval_limit, label_fee, return_window_days, credit_window_days, repeat_return_limit, "
+        "lookback_days, deduction_percent, approval_channel, signature. "
+        "Omit any field not explicitly answered."
+    )
+    prompt = "Conversation:\n" + "\n".join(conv_lines)
+    try:
+        out = model_mod.CLIENT.complete(
+            system=system, prompt=prompt, model=(cfg.get("model") or None),
+            provider=(cfg.get("provider") or None), max_tokens=int(cfg.get("max_tokens") or 600),
+            timeout=int(cfg.get("timeout_s") or 20), stage="mold_extract",
+            product=pid, run_id=run_id,
+        )
+        data = _extract_json_payload(out.get("text") or "")
+    except Exception as e:
+        log.capture("mold_extract_error", product=pid, run_id=run_id, error=str(e)[:200])
+        return {}
+    if isinstance(data, dict) and isinstance(data.get("proposals"), list):
+        data = data["proposals"]
+    if not isinstance(data, list):
+        return {}
+
+    verified: dict[str, dict] = {}
+    rejected: list[dict] = []
+    for item in data:
+        if not isinstance(item, dict):
+            continue
+        raw_field = str(item.get("field") or "").strip().lower().replace("-", "_").replace(" ", "_")
+        spec = _MOLD_FIELD_ALIASES.get(raw_field)
+        if not spec:
+            rejected.append({"field": raw_field, "reason": "unknown_field"})
+            continue
+        canon_field, kind = spec
+        if canon_field in verified:
+            continue
+        qm = re.fullmatch(r"#?[Qq]?(\d+)", str(item.get("evidence_qn") or "").strip())
+        if not qm:
+            rejected.append({"field": raw_field, "reason": "bad_evidence_id"})
+            continue
+        qn = int(qm.group(1))
+        if qn < 1 or qn > len(answers):
+            rejected.append({"field": raw_field, "reason": "missing_evidence_id"})
+            continue
+        ans_rec = answers[qn - 1]
+        if not ans_rec.get("evidence_usable", True):
+            rejected.append({"field": raw_field, "reason": "unusable_evidence"})
+            continue
+        ans_text = str(ans_rec.get("answer") or "")
+        if not ans_text.strip() or ans_text.lower().startswith("(no answer"):
+            rejected.append({"field": raw_field, "reason": "empty_answer"})
+            continue
+
+        raw_val = item.get("value")
+        val = None
+        if kind in ("decimal", "int", "percent"):
+            if isinstance(raw_val, bool) or raw_val is None:
+                rejected.append({"field": raw_field, "reason": "non_numeric"})
+                continue
+            num_s = str(raw_val).strip().lstrip("$").rstrip("%").strip()
+            if not re.fullmatch(r"\d+(?:\.\d+)?", num_s):
+                rejected.append({"field": raw_field, "reason": "bad_number_format"})
+                continue
+            if not _number_in_text(num_s, ans_text):
+                rejected.append({"field": raw_field, "reason": "number_not_in_answer"})
+                continue
+            d_val = D(num_s)
+            if kind == "int":
+                if d_val != d_val.to_integral_value():
+                    rejected.append({"field": raw_field, "reason": "non_integer"})
+                    continue
+                ival = int(d_val)
+                if canon_field != "repeat_limit" and ival <= 0:
+                    rejected.append({"field": raw_field, "reason": "non_positive"})
+                    continue
+                val = ival
+            elif kind == "decimal":
+                val = d_val
+            else:
+                if d_val < 0 or d_val > D("100"):
+                    rejected.append({"field": raw_field, "reason": "percent_out_of_range"})
+                    continue
+                if raw_field == "missing_parts_rate" and d_val < D("1") and "." in num_s:
+                    val = d_val
+                else:
+                    val = d_val / D("100")
+        elif kind == "channel":
+            s_val = str(raw_val or "").strip()
+            if not s_val or len(s_val) > 80 or not re.fullmatch(r"#?[A-Za-z0-9][A-Za-z0-9_-]{0,60}", s_val):
+                rejected.append({"field": raw_field, "reason": "bad_channel"})
+                continue
+            if s_val not in ans_text:
+                rejected.append({"field": raw_field, "reason": "channel_not_in_answer"})
+                continue
+            val = s_val
+        elif kind == "text":
+            s_val = str(raw_val or "").strip()
+            if len(s_val) < 2 or len(s_val) > 100 or s_val not in ans_text:
+                rejected.append({"field": raw_field, "reason": "signature_not_in_answer"})
+                continue
+            val = s_val
+
+        verified[canon_field] = {
+            "value": val,
+            "evidence": f"conversations/{pid}/{run_id or 'run'}.md#Q{qn}",
+            "quote": ans_text[:180],
+            "qn": qn,
+        }
+
+    log.capture("mold_extract_result", product=pid, run_id=run_id,
+                accepted=sorted(verified.keys()), rejected=rejected[:20])
+    return verified
+
+
 def role_key(person: dict) -> str:
     t = (str(person.get("role", "")) + " " + str(person.get("display_name", person.get("name", "")))).lower()
     if "financ" in t:
@@ -465,6 +653,9 @@ class Factory:
                       "Return ONLY a JSON array of strings. Each question: one sentence ending with '?', "
                       "under 200 characters, no broad/list-all or every-rule wording.")
             prompt = f"Role: {qinfo.get('key')}\nAnswers so far:\n{evidence}\nPropose at most two questions as a JSON array."
+            # Count the attempt BEFORE calling: failed/slow/timed-out calls also consume caps.
+            model_calls_total += 1
+            model_calls_person[pkey] = model_calls_person.get(pkey, 0) + 1
             try:
                 out = model_mod.CLIENT.complete(
                     system=system, prompt=prompt, model=(cfg.get("model") or None),
@@ -472,8 +663,6 @@ class Factory:
                     timeout=int(cfg.get("timeout_s") or 20), stage="discover_questions",
                     product=pid, run_id=args.get("run_id", ""))
                 raw = (out.get("text") or "").strip()
-                model_calls_total += 1
-                model_calls_person[pkey] = model_calls_person.get(pkey, 0) + 1
                 # Tolerate markdown fences and prose: use text from first [ to last ].
                 raw = raw.replace("```json", "```").replace("```JSON", "```")
                 if raw.startswith("```"):
@@ -577,6 +766,7 @@ class Factory:
 
         self._write_conversations(pid, args.get("run_id", ""), answers)
         defaults, parsed, decisions = [], {}, []
+        verified_mold = _propose_and_verify_mold(answers, pid, args.get("run_id", ""))
 
         def usable(answers_list):
             return [a for a in answers_list if a.get("evidence_usable", True)]
@@ -630,13 +820,30 @@ class Factory:
                 val = cast(next(g for g in m.groups() if g))
                 parsed[name] = val
                 evidence = f"conversations/{pid}/{args.get('run_id','run')}.md#Q{qidx or topic_qidx}" if (qidx or topic_qidx) else f"conversations/{pid}/{args.get('run_id','run')}.md#Q1"
-                decisions.append({"field": name, "value": str(val), "source": "confirmed", "evidence": evidence,
-                                  "quote": (ans.get("answer","")[:180] if ans else source[:180])})
+                dec = {"field": name, "value": str(val), "source": "confirmed", "method": "regex",
+                       "evidence": evidence,
+                       "quote": (ans.get("answer","")[:180] if ans else source[:180])}
+                if name in verified_mold:
+                    vm = verified_mold[name]
+                    if val != vm["value"]:
+                        dec["model_conflict"] = str(vm["value"])
+                    else:
+                        dec["method"] = "model_verified"
+                        dec["evidence"] = vm["evidence"]
+                        dec["quote"] = vm["quote"]
+                decisions.append(dec)
+            elif name in verified_mold:
+                vm = verified_mold[name]
+                parsed[name] = vm["value"]
+                decisions.append({
+                    "field": name, "value": str(vm["value"]), "source": "confirmed",
+                    "method": "model_verified", "evidence": vm["evidence"], "quote": vm["quote"],
+                })
             else:
                 parsed[name] = default
                 defaults.append({"field": name, "value": str(default), "why": why_default})
                 evidence = f"conversations/{pid}/{args.get('run_id','run')}.md#Q{topic_qidx}" if topic_qidx else f"conversations/{pid}/{args.get('run_id','run')}.md#Q1"
-                decisions.append({"field": name, "value": str(default), "source": "default",
+                decisions.append({"field": name, "value": str(default), "source": "default", "method": "default",
                                   "evidence": evidence,
                                   "why": why_default})
 
@@ -684,19 +891,114 @@ class Factory:
             holiday_window = int(hwm.group(1)) if hwm else parsed["return_window"]
             decisions.append({
                 "field": "holiday_window", "value": f"{holiday_window} ({m1}/{d1}-{m2}/{d2})",
-                "source": "confirmed", "evidence": f"conversations/{pid}/{args.get('run_id','run')}.md#Q1",
+                "source": "confirmed", "method": "regex", "evidence": f"conversations/{pid}/{args.get('run_id','run')}.md#Q1",
                 "quote": hm.group(0)[:180],
             })
 
-        chan_m = re.search(r"approvals?\s+go\s+to\s+([a-z0-9_-]+)", combined_text, re.I)
-        approval_channel = chan_m.group(1) if chan_m else "refund-approvals"
+        chan_pat = r"approvals?\s+go\s+to\s+([a-z0-9_-]+)"
+        chan_m = re.search(chan_pat, combined_text, re.I)
+        if chan_m:
+            approval_channel = chan_m.group(1)
+            cqidx, cans = ans_index_for("finance", "approval channel", chan_pat)
+            dec = {
+                "field": "approval_channel", "value": approval_channel,
+                "source": "confirmed", "method": "regex",
+                "evidence": f"conversations/{pid}/{args.get('run_id','run')}.md#Q{cqidx or 1}",
+                "quote": (cans.get("answer", "")[:180] if cans else chan_m.group(0)[:180]),
+            }
+            if "approval_channel" in verified_mold:
+                vm = verified_mold["approval_channel"]
+                if approval_channel != vm["value"]:
+                    dec["model_conflict"] = str(vm["value"])
+                else:
+                    dec["method"] = "model_verified"
+                    dec["evidence"] = vm["evidence"]
+                    dec["quote"] = vm["quote"]
+            decisions.append(dec)
+        elif "approval_channel" in verified_mold:
+            vm = verified_mold["approval_channel"]
+            approval_channel = vm["value"]
+            decisions.append({
+                "field": "approval_channel", "value": approval_channel,
+                "source": "confirmed", "method": "model_verified",
+                "evidence": vm["evidence"], "quote": vm["quote"],
+            })
+        else:
+            approval_channel = "refund-approvals"
+
+        missing_parts_rate = POLICY_V1.missing_parts_rate
+        if "missing_parts_rate" in verified_mold:
+            vm = verified_mold["missing_parts_rate"]
+            ded_pat = r"deduct\w*[^.\n]{0,30}?(\d{1,2})\s?%|(\d{1,2})\s?%[^.\n]{0,30}?(?:missing parts|deduct)"
+            ded_src = ans_for("finance", "deduction") or ans_for("support", "deduction") or combined_text
+            ded_m = re.search(ded_pat, ded_src, re.I)
+            if ded_m:
+                regex_rate = D(next(g for g in ded_m.groups() if g)) / D("100")
+                if regex_rate != vm["value"]:
+                    missing_parts_rate = regex_rate
+                    dqidx, dans = ans_index_for("finance", "deduction", ded_pat)
+                    decisions.append({
+                        "field": "missing_parts_rate", "value": str(regex_rate),
+                        "source": "confirmed", "method": "regex",
+                        "model_conflict": str(vm["value"]),
+                        "evidence": f"conversations/{pid}/{args.get('run_id','run')}.md#Q{dqidx or 1}",
+                        "quote": (dans.get("answer", "")[:180] if dans else ded_m.group(0)[:180]),
+                    })
+                else:
+                    missing_parts_rate = vm["value"]
+                    decisions.append({
+                        "field": "missing_parts_rate", "value": str(missing_parts_rate),
+                        "source": "confirmed", "method": "model_verified",
+                        "evidence": vm["evidence"], "quote": vm["quote"],
+                    })
+            else:
+                missing_parts_rate = vm["value"]
+                decisions.append({
+                    "field": "missing_parts_rate", "value": str(missing_parts_rate),
+                    "source": "confirmed", "method": "model_verified",
+                    "evidence": vm["evidence"], "quote": vm["quote"],
+                })
+
+        repeat_lookback_days = None
+        if "repeat_lookback_days" in verified_mold:
+            vm = verified_mold["repeat_lookback_days"]
+            lb_pat = r"(?:look\s*back|lookback|last|in|past)\D{0,25}(\d{1,3})\s*days?\b|(\d{1,3})\s*days?\b[^.\n]{0,30}(?:look\s*back|lookback|repeat)"
+            lb_src = ans_for("ops", "lookback") or combined_text
+            lb_m = re.search(lb_pat, lb_src, re.I)
+            if lb_m:
+                regex_lb = int(next(g for g in lb_m.groups() if g))
+                if regex_lb != vm["value"]:
+                    repeat_lookback_days = regex_lb
+                    lqidx, lans = ans_index_for("ops", "lookback", lb_pat)
+                    decisions.append({
+                        "field": "repeat_lookback_days", "value": str(regex_lb),
+                        "source": "confirmed", "method": "regex",
+                        "model_conflict": str(vm["value"]),
+                        "evidence": f"conversations/{pid}/{args.get('run_id','run')}.md#Q{lqidx or 1}",
+                        "quote": (lans.get("answer", "")[:180] if lans else lb_m.group(0)[:180]),
+                    })
+                else:
+                    repeat_lookback_days = vm["value"]
+                    decisions.append({
+                        "field": "repeat_lookback_days", "value": str(repeat_lookback_days),
+                        "source": "confirmed", "method": "model_verified",
+                        "evidence": vm["evidence"], "quote": vm["quote"],
+                    })
+            else:
+                repeat_lookback_days = vm["value"]
+                decisions.append({
+                    "field": "repeat_lookback_days", "value": str(repeat_lookback_days),
+                    "source": "confirmed", "method": "model_verified",
+                    "evidence": vm["evidence"], "quote": vm["quote"],
+                })
+
         out_of_stock_action = "credit" if re.search(r"out-of-stock[^.\n]{0,50}credit", combined_text, re.I) else "refund"
 
         tools_map, defaulted_tools = _discover_tools_map(world_tools)
         if world_tools:
             decisions.append({
                 "field": "tools", "value": f"{len(tools_map)} tools mapped",
-                "source": "confirmed", "evidence": f"conversations/{pid}/{args.get('run_id','run')}.md#Q1",
+                "source": "confirmed", "method": "regex", "evidence": f"conversations/{pid}/{args.get('run_id','run')}.md#Q1",
                 "quote": ", ".join(sorted(tools_map.values()))[:180],
             })
 
@@ -740,6 +1042,7 @@ class Factory:
             late_window=parsed["late_window"],
             label_fee=parsed["label_fee"],
             repeat_limit=parsed["repeat_limit"],
+            missing_parts_rate=missing_parts_rate,
             holiday_window=holiday_window,
             holiday_start=holiday_start,
             holiday_end=holiday_end,
@@ -754,6 +1057,8 @@ class Factory:
                 "policy": pol.to_dict(), "defaults": defaults, "decisions": decisions,
                 "unmodeled_rules": unmodeled_rules,
                 "success": "70% routine tickets closed without a person; zero policy breaches"}
+        if repeat_lookback_days is not None:
+            mold["repeat_lookback_days"] = repeat_lookback_days
         self.store.put("molds", pid, mold)
         return answers, mold
 
@@ -959,7 +1264,8 @@ class Factory:
                 lines.append(f"- {k}: {v}  [CONFIRMED] (source: {dec.get('evidence', fallback_src)})")
         lines += ["", "## Decisions with evidence", ""]
         for i, dec in enumerate(decisions, 1):
-            lines.append(f"- D{i}: {dec.get('field')}={dec.get('value')} source={dec.get('source')} evidence={dec.get('evidence')}")
+            method_part = f" method={dec.get('method')}" if dec.get("method") else ""
+            lines.append(f"- D{i}: {dec.get('field')}={dec.get('value')} source={dec.get('source')}{method_part} evidence={dec.get('evidence')}")
             if dec.get("source") == "default":
                 lines.append(f"  - DEFAULT: {dec.get('why','no clear answer was captured')}")
             elif dec.get("quote"):

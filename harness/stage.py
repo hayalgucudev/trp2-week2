@@ -95,6 +95,29 @@ def record(*, product: str, stage: str, run_id: str = "", model: str = "none",
     return row
 
 
+def record_routing(*, product: str, run_id: str = "", ticket_id: str = "",
+                   routing: str = "rules", calls_avoided: int = 0,
+                   fallback_used: bool = False, reason: str = "",
+                   stage: str = "intent_flags") -> dict:
+    """Append one per-ticket routing row (rules vs model, calls avoided) to ledger/ledger.jsonl."""
+    row = {
+        "kind": "routing",
+        "product": str(product),
+        "stage": str(stage),
+        "run_id": str(run_id),
+        "ticket_id": str(ticket_id),
+        "routing": ("model" if routing == "model" else "rules"),
+        "calls_avoided": int(calls_avoided or 0),
+        "fallback_used": bool(fallback_used),
+        "reason": str(reason or "")[:200],
+        "ts": time.time(),
+    }
+    path = ledger_path()
+    with open(path, "a", encoding="utf-8") as f:
+        f.write(json.dumps(row, default=str) + "\n")
+    return row
+
+
 def stage_cost(rows: list[dict], *, product: str, stage_name: str, run_id: str = "") -> dict:
     """Sum model_call costs for a stage. Stage cost is derived, never stored as money-bearing stage row."""
     total = 0.0

@@ -17,14 +17,21 @@ py -m harness
 
 ### Sandbox / Container (`linux/amd64`)
 Env vars read dynamically via `harness/config.py` (missing vars do not crash startup):
-- `SIMHOURS_MODEL_OPENAI_BASE_URL`
-- `SIMHOURS_MODEL_ANTHROPIC_BASE_URL`
-- `SIMHOURS_MODEL_API_KEY`
+- `SIMHOURS_MODEL_OPENAI_BASE_URL`, `SIMHOURS_MODEL_ANTHROPIC_BASE_URL`, `SIMHOURS_MODEL_API_KEY`, `SIMHOURS_MODEL` (sandbox priority)
+- `HARNESS_MODEL_BASE_URL` (or `HARNESS_MODEL_OPENAI_BASE_URL` / `HARNESS_MODEL_ANTHROPIC_BASE_URL`), `HARNESS_MODEL_API_KEY`, `HARNESS_MODEL_FORMAT` (`openai` or `anthropic`), `HARNESS_MODEL` (local machine fallback)
 - `SIMHOURS_BUDGET_USD`
 - `SIMHOURS_GIT_REMOTE`
 - `SIMHOURS_WORKDIR`
 - `SIMHOURS_SIGNING_SECRET` / `SIMHOURS_SECRET` (or `data/secret.txt`)
 - `PORT` (default `8080`), `PUBLIC_URL`, `POLICY_TZ` (default `America/New_York`), `AMOUNT_UNIT` (default `cents`)
+
+### Model Routing Configuration (`routing.json`)
+`routing.json` configures optional model assistance per stage (`discover_questions`, `mold_extract`, `intent_flags`). All stages default to `"enabled": false`, preserving deterministic behavior unless explicitly enabled. Never put API keys in `routing.json` or any committed/artifact file—provide keys only via `SIMHOURS_MODEL_API_KEY` or `HARNESS_MODEL_API_KEY` in the environment:
+```powershell
+$env:HARNESS_MODEL_BASE_URL = "https://api.example.com/v1"
+$env:HARNESS_MODEL_FORMAT = "openai"   # or "anthropic"
+$env:HARNESS_MODEL_API_KEY = "<from secret manager / env only>"
+```
 
 Build and run container (Docker build not yet verified in this workspace; verify locally before submission):
 ```powershell
@@ -54,13 +61,14 @@ git status --short
   - `policy-engine` (`harness/policy.py`, `harness/desk.py`): mold-driven deterministic decision and execution engine
   - `discovery-script` (`harness/factory.py`): persona interview, policy page reader, evidence-linked mold builder
   - `gate` (`checks/gate.py`): hidden rule, regression, red-team, and planted-bug verification suite
-  - `model-client` (`harness/model.py`): Anthropic-compatible `/v1/messages` client with worst-case budget pre-checks
-- **Models** (`pricing.json`, official Anthropic base input/output rates retrieved 2026-12-17):
-  - `claude-haiku-4-5` (\$1.00 / \$5.00 per 1M input/output tokens)
-  - `claude-sonnet-4-5` (\$3.00 / \$15.00 per 1M; noted retired on provider page)
-  - `claude-sonnet-4-6` (\$3.00 / \$15.00 per 1M)
-  - `claude-opus-4-5` (\$5.00 / \$25.00 per 1M)
-  - Any unlisted model records `cost_usd: null` (`not measured`) and is refused by budget pre-check when `SIMHOURS_BUDGET_USD` is set.
+  - `model-client` (`harness/model.py`): provider-neutral OpenAI (`/chat/completions`) and Anthropic (`/v1/messages`) client with `routing.json` stage routing, `_redact` error scrubbing, and worst-case budget pre-checks
+- **Registered Models** (`routing.json` candidate list; all stages disabled by default, none verified against a live endpoint yet):
+  - `claude-haiku-4-5` (`anthropic`): cheap/fast option for `intent_flags` (yes/no flags only) when enabled; priced in `pricing.json` (\$1.00 / \$5.00 per 1M input/output tokens)
+  - `claude-sonnet-4-5` (`anthropic`): higher-quality option for `mold_extract` / `discover_questions` proposals when enabled; priced in `pricing.json` (\$3.00 / \$15.00 per 1M; noted retired on provider page)
+  - `gpt-4o-mini` (`openai`): cheap OpenAI-format option for `intent_flags` / `discover_questions` when enabled; not in `pricing.json` so cost is `null` (`not measured`)
+- **Pricing Table** (`pricing.json`, official Anthropic base input/output rates retrieved 2026-12-17):
+  - `claude-haiku-4-5` (\$1.00 / \$5.00 per 1M), `claude-sonnet-4-5` (\$3.00 / \$15.00 per 1M), `claude-sonnet-4-6` (\$3.00 / \$15.00 per 1M), `claude-opus-4-5` (\$5.00 / \$25.00 per 1M)
+  - Any unlisted or free model records `cost_usd: null` (`not measured`) and is refused by budget pre-check when `SIMHOURS_BUDGET_USD` is set.
 
 ## Repository Layout
 | Path | Purpose |
@@ -88,7 +96,7 @@ git status --short
   - All Python modules under `harness/`, `checks/`, `tools/`, `tests/` (including `FakeWorld`, `AlternateFakeWorld`, hidden gate + planted-bug suite, atomic version router, ledger accounting, and `make_records.py` record generator) are original code written for this harness.
 
 ## Known Limits & Security Rules
-- Secrets (`whsec_...`, `SIMHOURS_MODEL_API_KEY`) live only in env vars or `data/secret.txt` (never committed; `data/` is gitignored).
+- Secrets (`whsec_...`, `SIMHOURS_MODEL_API_KEY`, `HARNESS_MODEL_API_KEY`) live only in env vars or `data/secret.txt` (never put API keys in `routing.json`, code, logs, or committed files; `data/` is gitignored).
 - Relay transport is **not** implemented (HTTPS only).
 - Check `CLAIMS.md` for the full list of disclosed gaps and unmeasured items.
 - Unmodeled discovery rules are recorded in the mold (mold.json/MOLD.md) with conversation evidence, and decide() hands off to a person when Case.unmodeled_rule is set. Nothing in desk.py sets Case.unmodeled_rule from live ticket text yet, so this does **not** protect live traffic (evidence/gap recording only; not a live-traffic claim).

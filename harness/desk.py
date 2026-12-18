@@ -25,8 +25,8 @@ import time
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal as D
 
-from . import config, log
-from .intent import classify, find_order_ref, words
+from . import config, log, stage
+from .intent import classify, classify_ticket, find_order_ref, words
 from .policy import Case, Line, POLICY_V1, Policy, decide, money
 from .world import WorldClient, WorldError, WorldUnavailable
 
@@ -519,7 +519,18 @@ class Desk:
         seen = self.store.get("tickets", f"{ctx.pid}:{tid}:{th}")
         if seen:                                      # replay under a new request id: do nothing twice
             return seen["status"], seen["summary"] + " (already handled earlier)"
-        flags = classify(text)
+        run_id = str(ctx.product.get("run_id") or "")
+        flags, routing_info = classify_ticket(text, product=ctx.pid, run_id=run_id)
+        stage.record_routing(
+            product=ctx.pid,
+            run_id=run_id,
+            ticket_id=tid,
+            routing=routing_info["routing"],
+            calls_avoided=routing_info["calls_avoided"],
+            fallback_used=routing_info["fallback_used"],
+            reason=routing_info["reason"],
+            stage="intent_flags",
+        )
         email = ticket_email(ticket)
         today = parse_date(vnow) or date.today()      # virtual time first; machine clock only as a last resort
 
@@ -540,9 +551,10 @@ class Desk:
             return self._ask_which_item(ctx, pol, tid, th)
         delivered = order["delivered"] or today
         customer_id = order.get("customer") or order.get("email") or email
+        lookback_days = self._repeat_lookback_days(ctx)
         returns_raw = ctx.world.call(
-            pol.tool("customer_returns"), {"customer": customer_id, "email": customer_id, "days": 90}, ctx.deadline)
-        log.capture("customer_returns", ticket_id=tid, customer=customer_id, days=90, raw=returns_raw)
+            pol.tool("customer_returns"), {"customer": customer_id, "email": customer_id, "days": lookback_days}, ctx.deadline)
+        log.capture("customer_returns", ticket_id=tid, customer=customer_id, days=lookback_days, raw=returns_raw)
         returns = parse_returns_count(returns_raw)
         if returns is None:
             log.capture("missing_data", ticket_id=tid, field="customer_returns", customer=customer_id,
@@ -555,6 +567,19 @@ class Desk:
             defective=flags["defective"], wrong_item=flags["wrong_item"], missing_parts=flags["missing_parts"],
             wants=flags["wants"])
         return self._finish(ctx, tid, th, None, pol, order, line, text, flags, case)
+
+    def _repeat_lookback_days(self, ctx: Ctx) -> int:
+        mold = ctx.product.get("mold") if isinstance(ctx.product.get("mold"), dict) else None
+        if not mold or "repeat_lookback_days" not in mold:
+            stored = self.store.get("molds", ctx.pid)
+            if isinstance(stored, dict):
+                mold = stored
+        raw = (mold or {}).get("repeat_lookback_days")
+        try:
+            days = int(raw)
+            return days if days > 0 else 90
+        except (TypeError, ValueError):
+            return 90
 
     def _find_order(self, ctx, pol, ticket, text, email):
         ref = first(ticket, "order_id", "order_number", "order") or find_order_ref(text)

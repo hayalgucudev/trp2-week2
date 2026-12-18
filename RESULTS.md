@@ -13,7 +13,13 @@ All totals are re-added and asserted in code. Missing measurements are written a
 
 No stage or model call rows recorded yet in `ledger/ledger.jsonl`. Cost/time: `not measured`.
 
+## Model Calls and Cost per Stage
+
+No model calls recorded in `ledger/ledger.jsonl`. Model calls/cost: `not measured`.
+
 ## Accepted Changes and Routing
+
+No ticket routing rows recorded yet in `ledger/ledger.jsonl`. Routing effects: `not measured`.
 
 No change releases recorded yet in `ledger/ledger.jsonl`.
 
