@@ -1,0 +1,14 @@
+{
+  "version": 1,
+  "note": "Stage-to-model routing. A model may only propose; code validates. All stages default disabled so behavior matches deterministic path. The models under registered_models are candidates only: none has been verified against a real endpoint.",
+  "stages": {
+    "discover_questions": { "provider": "openai", "model": "", "max_tokens": 400, "timeout_s": 20, "enabled": false },
+    "mold_extract":       { "provider": "openai", "model": "", "max_tokens": 600, "timeout_s": 20, "enabled": false },
+    "intent_flags":       { "provider": "openai", "model": "", "max_tokens": 200, "timeout_s": 10, "enabled": false }
+  },
+  "registered_models": [
+    { "model": "claude-haiku-4-5", "provider": "anthropic", "note": "Cheap/fast option for intent_flags (yes/no flags only) when enabled; cost measured only if listed in pricing.json." },
+    { "model": "claude-sonnet-4-5", "provider": "anthropic", "note": "Higher-quality option for mold_extract/discover_questions proposals when enabled; cost measured only if listed in pricing.json." },
+    { "model": "gpt-4o-mini", "provider": "openai", "note": "Cheap OpenAI-format option for intent_flags/discover_questions when enabled; cost not in pricing.json unless added (reported as not measured)." }
+  ]
+}

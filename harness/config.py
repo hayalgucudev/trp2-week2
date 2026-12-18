@@ -51,21 +51,43 @@ def secret() -> str:
 
 
 def model_openai_base_url() -> str:
-    return os.environ.get("SIMHOURS_MODEL_OPENAI_BASE_URL", "").strip().rstrip("/")
+    # Priority: sandbox SIMHOURS_* then local HARNESS_*.
+    return (os.environ.get("SIMHOURS_MODEL_OPENAI_BASE_URL", "").strip()
+            or os.environ.get("HARNESS_MODEL_OPENAI_BASE_URL", "").strip()).rstrip("/")
 
 
 def model_anthropic_base_url() -> str:
-    return os.environ.get("SIMHOURS_MODEL_ANTHROPIC_BASE_URL", "").strip().rstrip("/")
+    return (os.environ.get("SIMHOURS_MODEL_ANTHROPIC_BASE_URL", "").strip()
+            or os.environ.get("HARNESS_MODEL_ANTHROPIC_BASE_URL", "").strip()).rstrip("/")
+
+
+def model_base_url() -> str:
+    # Generic base URL for local use; format decides wire protocol.
+    return (os.environ.get("HARNESS_MODEL_BASE_URL", "").strip()
+            or model_openai_base_url() or model_anthropic_base_url()).rstrip("/")
+
+
+def model_format() -> str:
+    # 'openai' or 'anthropic'. Default inferred from which URL is set.
+    fmt = (os.environ.get("HARNESS_MODEL_FORMAT", "").strip()
+           or os.environ.get("SIMHOURS_MODEL_FORMAT", "").strip()).lower()
+    if fmt in ("openai", "anthropic"):
+        return fmt
+    if os.environ.get("SIMHOURS_MODEL_ANTHROPIC_BASE_URL", "").strip() or os.environ.get("HARNESS_MODEL_ANTHROPIC_BASE_URL", "").strip():
+        return "anthropic"
+    return "openai"
 
 
 def model_api_key() -> str:
-    # Never write this to disk or logs.
-    return os.environ.get("SIMHOURS_MODEL_API_KEY", "").strip()
+    # Never write this to disk or logs. Priority: SIMHOURS then HARNESS.
+    return (os.environ.get("SIMHOURS_MODEL_API_KEY", "").strip()
+            or os.environ.get("HARNESS_MODEL_API_KEY", "").strip())
 
 
 def model_name() -> str:
     # Optional override; sandbox may provide its own model routing.
-    return os.environ.get("SIMHOURS_MODEL", os.environ.get("SIMHOURS_MODEL_NAME", "")).strip()
+    return (os.environ.get("SIMHOURS_MODEL", os.environ.get("SIMHOURS_MODEL_NAME", "")).strip()
+            or os.environ.get("HARNESS_MODEL", "").strip())
 
 
 def budget_usd() -> float | None:
