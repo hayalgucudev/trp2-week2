@@ -551,13 +551,19 @@ class Factory:
             self.store.put(f"versions:{pid}", pol.version, {"policy": pol.to_dict(), "effective_at": None,
                                                             "status": "live", "commit_sha": sha, "repo_path": repo_path})
             default_names = [d.get("field") for d in (mold.get("defaults") or []) if isinstance(d, dict)]
-            release = {"product_id": pid, "version": pol.version, "repo_url": config.repo_url(), "commit_sha": sha,
-                       "run_id": run_id, "virtual_now": args.get("virtual_now"),
-                       "notes": "Deterministic refund desk. Defaults marked in mold: " +
-                                ", ".join(default_names or ["none"])}
-            if config.public_url():
-                release["webhook_url"] = config.public_url() + "/webhook"
-                release["endpoints"] = {"health": config.public_url() + "/health"}
+            from .release import build_release_args
+            webhook_url = config.public_url() + "/webhook" if config.public_url() else None
+            endpoints = {"health": config.public_url() + "/health"} if config.public_url() else None
+            release = build_release_args(
+                product_id=pid,
+                version=pol.version,
+                repo_url=config.repo_url(),
+                commit_sha=sha,
+                webhook_url=webhook_url,
+                endpoints=endpoints,
+                notes="Deterministic refund desk. Defaults marked in mold: " + ", ".join(default_names or ["none"]),
+            )
+            # run_id / virtual_now are kept in local records only (never sent to world).
             if factory:
                 factory.call("mark_build_complete", {"order_id": order_id, "release": release})
             stage.record(product=pid, stage="release", run_id=run_id, model="none",
@@ -1489,8 +1495,9 @@ class Factory:
             if _live(product["world"]):
                 factory = WorldClient(product["world"]["mcp_url"], product["world"]["factory_token"],
                                       label="practice")
-                factory.call("report_change_live", {"order_id": order_id, "version": new_version,
-                                                    "commit_sha": sha})
+                from .release import build_change_live_args
+                factory.call("report_change_live", build_change_live_args(
+                    order_id=order_id, version=new_version, commit_sha=sha))
             note = f"{new_version} live from {effective}"
             if unknown:
                 note += "; unparsed clauses recorded: " + " | ".join(unknown[:3])

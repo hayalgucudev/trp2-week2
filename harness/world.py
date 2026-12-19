@@ -239,6 +239,9 @@ class WorldClient:
         schema = self.tools().get(tool) or {}
         props = schema.get("properties")
         if not props:
+            # Still apply schema conformance when a schema exists (may use $ref-only/other forms).
+            if schema:
+                return self._conform_args(tool, args, schema)
             return args
         out = {}
         for k, v in args.items():
@@ -250,7 +253,7 @@ class WorldClient:
                     out[cand] = v
                     break
             else:
-                log.capture("arg_dropped", tool=tool, arg=k, accepted=list(props))
+                log.capture("arg_dropped", tool=tool, arg=k, path=k, accepted=list(props))
         # Coerce enum values only when the exact value is NOT accepted by schema.
         for k, v in list(out.items()):
             spec = props.get(k) or {}
@@ -261,7 +264,19 @@ class WorldClient:
                         log.capture("arg_coerced", tool=tool, arg=k, from_value=v, to_value=cand, enum=enum)
                         out[k] = cand
                         break
-        return out
+        return self._conform_args(tool, out, schema)
+
+    def _conform_args(self, tool: str, args: dict, schema: dict) -> dict:
+        """Conform args recursively to JSON schema; drop unknown keys when additionalProperties is false."""
+        try:
+            from .release import conform_args_to_tool_schema
+            conformed, dropped = conform_args_to_tool_schema(tool, args, schema)
+        except Exception:
+            return args
+        for p in dropped:
+            # Log PATH only, never the value.
+            log.capture("arg_dropped", tool=tool, arg=p, path=p)
+        return conformed if isinstance(conformed, dict) else args
 
     # ---------------- the one function the rest of the code uses ----------------
     def call(self, tool: str, args: dict, deadline: float | None = None):

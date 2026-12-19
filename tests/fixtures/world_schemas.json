@@ -1,0 +1,215 @@
+{
+  "ask_person": {
+    "properties": {
+      "persona_id": {
+        "pattern": "^[a-z0-9][a-z0-9._-]{0,99}$",
+        "title": "Persona Id",
+        "type": "string"
+      },
+      "question": {
+        "maxLength": 500,
+        "minLength": 1,
+        "title": "Question",
+        "type": "string"
+      }
+    },
+    "required": [
+      "persona_id",
+      "question"
+    ],
+    "type": "object",
+    "additionalProperties": false,
+    "title": "AskPerson"
+  },
+  "mark_build_complete": {
+    "properties": {
+      "order_id": {
+        "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]{0,99}$",
+        "title": "Order Id",
+        "type": "string"
+      },
+      "release": {
+        "$ref": "#/$defs/Release"
+      }
+    },
+    "required": [
+      "order_id",
+      "release"
+    ],
+    "type": "object",
+    "$defs": {
+      "Release": {
+        "additionalProperties": false,
+        "description": "The release an order's build produced (factory contract v1 §4): where its code is, which\nversion, and where Sim Hours probes it (``endpoints.health``) and sends it webhooks.",
+        "properties": {
+          "product_id": {
+            "anyOf": [
+              {
+                "maxLength": 100,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Product Id"
+          },
+          "version": {
+            "maxLength": 64,
+            "minLength": 1,
+            "title": "Version",
+            "type": "string"
+          },
+          "repo_url": {
+            "anyOf": [
+              {
+                "pattern": "^https://[^\\s]{1,492}$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Repo Url"
+          },
+          "commit_sha": {
+            "anyOf": [
+              {
+                "pattern": "^[0-9a-f]{7,64}$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Commit Sha"
+          },
+          "image_digest": {
+            "anyOf": [
+              {
+                "pattern": "^sha256:[0-9a-f]{64}$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Image Digest"
+          },
+          "webhook_url": {
+            "anyOf": [
+              {
+                "pattern": "^https://[^\\s]{1,492}$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Webhook Url"
+          },
+          "endpoints": {
+            "anyOf": [
+              {
+                "maxProperties": 16,
+                "patternProperties": {
+                  "^[a-z][a-z0-9_]{0,40}$": {
+                    "pattern": "^https://[^\\s]{1,492}$",
+                    "type": "string"
+                  }
+                },
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Endpoints"
+          },
+          "notes": {
+            "anyOf": [
+              {
+                "maxLength": 1800,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Notes"
+          }
+        },
+        "required": [
+          "version"
+        ],
+        "title": "Release",
+        "type": "object"
+      }
+    },
+    "additionalProperties": false,
+    "description": "Say the order's app is built and deployed (spec 84): records its release and starts\nacceptance. One call per run: a repeat returns the first result and records nothing.",
+    "title": "MarkBuildComplete"
+  },
+  "report_change_live": {
+    "properties": {
+      "order_id": {
+        "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]{0,99}$",
+        "title": "Order Id",
+        "type": "string"
+      },
+      "version": {
+        "maxLength": 64,
+        "minLength": 1,
+        "title": "Version",
+        "type": "string"
+      },
+      "commit_sha": {
+        "anyOf": [
+          {
+            "pattern": "^[0-9a-f]{7,64}$",
+            "type": "string"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null,
+        "title": "Commit Sha"
+      },
+      "endpoints": {
+        "anyOf": [
+          {
+            "maxProperties": 16,
+            "patternProperties": {
+              "^[a-z][a-z0-9_]{0,40}$": {
+                "pattern": "^https://[^\\s]{1,492}$",
+                "type": "string"
+              }
+            },
+            "type": "object"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null,
+        "title": "Endpoints"
+      }
+    },
+    "required": [
+      "order_id",
+      "version"
+    ],
+    "type": "object",
+    "additionalProperties": false,
+    "description": "Say the change order's release is serving traffic (spec 84): records the new release (the\nproduct, repository and webhook URL carry over from the live one).",
+    "title": "ReportChangeLive"
+  }
+}
