@@ -80,7 +80,7 @@ def tool_describe(_args):
         models.append(config.model_name())
     elif config.model_anthropic_base_url():
         models.append("anthropic-compatible")
-    return {"contract_version": "1", "name": "Halden Harness (deterministic refund desk)",
+    return {"contract_version": "1", "name": "Factory Harness (deterministic ticket desk)",
             "version": config.harness_version(), "repo_url": config.repo_url(),
             "harnesses": ["policy-engine", "discovery-script", "gate", "model-client"],
             "models": models,
@@ -187,7 +187,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         if self.path.rstrip("/") in ("", "/health", "/healthz"):
-            return self._send(200, {"ok": True, "name": "halden-harness", "version": config.harness_version()})
+            return self._send(200, {"ok": True, "name": "factory-harness", "version": config.harness_version()})
         self._send(404, {"error": "not found"})
 
     def do_POST(self):
@@ -284,7 +284,7 @@ class Handler(BaseHTTPRequestHandler):
         if method == "initialize":
             return ok({"protocolVersion": params.get("protocolVersion", "2025-03-26"),
                        "capabilities": {"tools": {"listChanged": False}},
-                       "serverInfo": {"name": "halden-harness", "version": config.harness_version()}})
+                       "serverInfo": {"name": "factory-harness", "version": config.harness_version()}})
         if method == "ping":
             return ok({})
         if method == "tools/list":
@@ -312,5 +312,5 @@ def make_server(host="0.0.0.0", port=None):
 
 def main():
     srv = make_server()
-    print(f"Halden harness listening on port {srv.server_address[1]} (data in {config.data_dir()})", flush=True)
+    print(f"Factory harness listening on port {srv.server_address[1]} (data in {config.data_dir()})", flush=True)
     srv.serve_forever()

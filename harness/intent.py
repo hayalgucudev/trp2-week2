@@ -111,7 +111,7 @@ _DOMAIN_PATTERNS: tuple[tuple[str, str], ...] = (
 
 
 def ticket_domain(text: str) -> str | None:
-    """Conservatively detect non-Halden meal-kit/subscription ticket domains; None otherwise."""
+    """Conservatively detect non-meal-kit subscription ticket domains; None otherwise."""
     t = text or ""
     for domain, pat in _DOMAIN_PATTERNS:
         if _has(pat, t):

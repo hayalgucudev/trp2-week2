@@ -82,7 +82,7 @@ def num(x) -> D:
 
 
 def to_money(x) -> D:
-    """World amounts are US CENTS (Halden Trail world 2.0.0). Policy code works in dollars."""
+    """World amounts are US CENTS (world 2.0.0). Policy code works in dollars."""
     v = num(x)
     return v / 100 if config.amount_unit() == "cents" else v
 
@@ -133,14 +133,15 @@ def parse_order(raw: dict) -> dict:
     if isinstance(o.get("response"), dict) and isinstance(o["response"].get("order"), dict):
         o = o["response"]["order"]
     lines, ship_line_fee, ship_line_id = [], D("0"), None
-    raw_lines = first(o, "lines", "items", "line_items", default=[]) or []
+    raw_lines = first(o, "lines", "items", "line_items", "order_items", "contents", "box", default=[]) or []
     if isinstance(raw_lines, dict):
-        # dict may be keyed by line id or be a single line object
         vals = list(raw_lines.values())
         if vals and all(isinstance(v, dict) for v in vals):
             raw_lines = vals
         elif any(k in raw_lines for k in ("line_id", "id", "sku", "name", "paid", "price_paid")):
             raw_lines = [raw_lines]
+        elif vals and all(isinstance(v, (int, float, str)) for v in vals):
+            raw_lines = [{"name": k, "quantity": v} for k, v in raw_lines.items()]
         else:
             raw_lines = vals
     if not isinstance(raw_lines, list):
@@ -148,8 +149,8 @@ def parse_order(raw: dict) -> dict:
     for i, l in enumerate(raw_lines):
         if not isinstance(l, dict):
             continue
-        label = str(first(l, "name", "title", "item", "product", "description", "sku", default=""))
-        lid = str(first(l, "line_id", "id", "sku", default=i))
+        label = str(first(l, "name", "title", "item", "item_name", "meal", "meal_name", "product", "description", "sku", default=""))
+        lid = str(first(l, "line_id", "id", "item_id", "meal_id", "sku", default=i))
         if "shipping" in label.lower() or "shipping" in lid.lower():     # shipping may be its own line
             ship_line_fee, ship_line_id = money(to_money(first(l, "paid", "price_paid", "amount", default=0))), lid
             continue
@@ -165,9 +166,18 @@ def parse_order(raw: dict) -> dict:
                             to_money(first(p, "list_price", "price", "list", default=0))))
             else:
                 kit.append((str(p), D("0")))
+        paid_raw = first(l, "paid", "price_paid", "amount_paid", "line_total", "total", "amount")
+        if paid_raw is None:
+            unit_raw = first(l, "unit_price", "price", "list_price", default=0)
+            qty_raw = first(l, "quantity", "qty", default=1)
+            try:
+                qty = D(str(qty_raw))
+            except Exception:
+                qty = D("1")
+            paid_raw = D(str(unit_raw)) * qty
         lines.append(Line(
             id=lid, name=label,
-            price_paid=money(to_money(first(l, "paid", "price_paid", "amount_paid", "price", "total", default=0))),
+            price_paid=money(to_money(paid_raw)),
             final_sale=parse_bool(first(l, "final_sale", "is_final_sale", "finalSale", default=False)),
             already_refunded=money(to_money(first(l, "refunded", "amount_refunded", "already_refunded",
                                                   "refunded_amount", default=0))),
@@ -180,6 +190,8 @@ def parse_order(raw: dict) -> dict:
         email = str(o["email"]).lower()
     if not cust_id and isinstance(o.get("customer"), str) and "@" not in o.get("customer", ""):
         cust_id = str(o["customer"])
+    if not cust_id and isinstance(o.get("customer_id"), str):
+        cust_id = str(o["customer_id"])
     if not cust_id:
         cust_id = email
     ship = money(to_money(first(o, "shipping_fee", "shipping", "shipping_paid", default=0)))
@@ -187,7 +199,7 @@ def parse_order(raw: dict) -> dict:
         "id": str(first(o, "order_id", "id", "order_number", "number", default="")),
         "email": email, "customer": cust_id or email,
         "gift": parse_bool(first(o, "gift", "is_gift", "gift_flag", default=False)),
-        "delivered": parse_date(first(o, "delivered_at", "delivery_date", "delivered_on", "delivered")),
+        "delivered": parse_date(first(o, "delivered_at", "delivery_date", "delivered_on", "delivered", "delivery")),
         "shipping_fee": ship if ship > 0 else ship_line_fee,
         "shipping_line_id": ship_line_id,
         "open_dispute": parse_bool(first(o, "dispute_open", "open_dispute", "payment_dispute", default=False)),
@@ -324,6 +336,7 @@ class Ctx:
         self.world = WorldClient(w["mcp_url"], w["app_token"], label="live")
         self.deadline = deadline
         self.scout_calls: list[dict] = []
+        self.policy = None
 
 
 class Desk:
@@ -418,13 +431,17 @@ class Desk:
             if cached:
                 return cached
             t0 = time.time()
+            cap = min(25.0, config.deliver_budget_seconds())
             try:
-                result = self._process(args)
-            except WorldUnavailable as e:
+                result = self._process(args, deadline=t0 + cap)
+                if time.time() - t0 > cap:
+                    raise TimeoutError("delivery wall-clock cap")
+            except (WorldUnavailable, TimeoutError) as e:
                 log.capture("deliver_failed", request_id=rid, error=str(e)[:300])
-                self._queue_retry(args)
                 out = {"request_id": rid, "status": "deferred", "served_by_version": "",
-                       "summary": "A service was unavailable; the request is queued and will be retried."}
+                       "summary": "Not processed in time. No action was taken; a person needs to look at this ticket."}
+                self._queue_retry(args)
+                self.store.put("deliveries", key, out)
                 self._log_delivery(args, out, time.time() - t0)
                 return out
             except Exception as e:
@@ -432,6 +449,7 @@ class Desk:
                 log.capture("deliver_error_unprocessed", request_id=rid, error=f"{err_type}: {e}"[:300])
                 out = {"request_id": rid, "status": "handled", "served_by_version": "",
                        "summary": f"Not processed (internal error: {err_type}). No action was taken; a person needs to look at this ticket."}
+                self.store.put("deliveries", key, out)
                 self._log_delivery(args, out, time.time() - t0)
                 return out
             self.store.put("deliveries", key, result)
@@ -462,7 +480,7 @@ class Desk:
                 continue
 
     # ----- routing by kind -----
-    def _process(self, args: dict) -> dict:
+    def _process(self, args: dict, deadline: float | None = None) -> dict:
         pid = args.get("product_id") or ""
         rid = str(args.get("request_id") or "")
         kind = str(args.get("kind") or "")
@@ -479,7 +497,8 @@ class Desk:
         if pol is None:
             return {"request_id": rid, "status": "rejected", "served_by_version": "",
                     "summary": "No live version yet."}
-        ctx = Ctx(product, time.time() + config.deliver_budget_seconds())
+        ctx = Ctx(product, deadline or (time.time() + config.deliver_budget_seconds()))
+        ctx.policy = pol
         safe_payload = self._safe_ticket_payload(payload) if (kind == "ticket.created" or kind.startswith("ticket.")) else payload
         log.capture("deliver_in", request_id=rid, kind=kind, virtual_now=vnow, payload=safe_payload,
                     version=pol.version)
@@ -504,6 +523,16 @@ class Desk:
         done = self.store.get("actions", k)
         if done is not None:
             return done["result"]
+        if role == "note":
+            tools = (getattr(ctx, "policy", None).tools or {}) if getattr(ctx, "policy", None) else {}
+            if not str(tool or "").strip() or str(tool) == "helpdesk_note" and tools.get("note", "") == "":
+                once = f"{ctx.pid}:__note_unavailable__"
+                if self.store.get("actions", once) is None:
+                    log.capture("note_unavailable", product=ctx.pid, tool=tool)
+                    self.store.put("actions", once, {"tool": tool, "args": {}, "result": {"skipped": True, "reason": "note tool unavailable"}})
+                res = {"skipped": True, "reason": "note tool unavailable"}
+                self.store.put("actions", k, {"tool": tool, "args": args, "result": res})
+                return res
         try:
             res = self._call_world(ctx, tool, {**args, "idempotency_key": key}, getattr(ctx, "scout_calls", None))
         except WorldError as e:
@@ -773,8 +802,13 @@ class Desk:
         return None
 
     def _get_order(self, ctx, pol, ref, scout=None):
+        tool = pol.tool("get_order")
+        tools = (ctx.policy.tools if ctx.policy else None) or {}
+        if not tool or tool in ("payments_get_order", "payments_get"):
+            if "orders_get" in tools.values() or not tool:
+                tool = "orders_get"
         try:
-            raw = self._call_world(ctx, pol.tool("get_order"), {"order_id": ref}, scout)
+            raw = self._call_world(ctx, tool, {"order_id": ref}, scout)
         except WorldUnavailable:
             raise
         except Exception as e:

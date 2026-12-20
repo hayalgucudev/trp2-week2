@@ -44,6 +44,7 @@ from .questions import questions_for_role
 
 # Legacy name kept for compatibility with any existing imports/tests.
 QUESTIONS = [(role, q) for role in ("ops", "finance", "support", "it") for q in questions_for_role(role)]
+ORDER_STATES = {"queued", "discovering", "building", "testing", "deploying", "live", "failed"}
 FALLBACK_PEOPLE = [{"id": "rosa", "role": "head of customer operations"}, {"id": "tomas", "role": "finance lead"},
                    {"id": "ivy", "role": "support team lead"}, {"id": "sam", "role": "IT"}]
 
@@ -238,6 +239,7 @@ def _propose_and_verify_mold(answers: list[dict], pid: str, run_id: str) -> dict
 
 def role_key(person: dict) -> str:
     t = (str(person.get("role", "")) + " " + str(person.get("display_name", person.get("name", "")))).lower()
+    t = re.sub(r"[-_/]+", " ", t)
     if "account manager" in t:
         return "account_manager"
     if re.search(r"\baccounts\b", t):
@@ -275,8 +277,8 @@ def _repo_root() -> str:
     return os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 
 
-_HARNESS_GIT_NAME = "Halden Harness"
-_HARNESS_GIT_EMAIL = "harness@halden.local"
+_HARNESS_GIT_NAME = "Factory Harness"
+_HARNESS_GIT_EMAIL = "harness@factory.local"
 
 _MONTH_MAP = {
     "jan": 1, "feb": 2, "mar": 3, "apr": 4, "may": 5, "jun": 6,
@@ -310,6 +312,13 @@ def _discover_tools_map(world_tools: dict | None) -> tuple[dict[str, str], list[
     defaulted: list[str] = []
     avail_norm = {n: n.lower().replace(".", "_").replace("-", "_") for n in available}
     for role, default_name in DEFAULT_TOOLS.items():
+        if role == "note" and default_name not in available:
+            has_note = any(norm == "helpdesk_note" or norm.endswith("_note") or "note" in norm.split("_")
+                           for norm in avail_norm.values())
+            if not has_note:
+                mapping[role] = ""
+                defaulted.append(role)
+                continue
         if default_name in available:
             mapping[role] = default_name
             continue
@@ -326,6 +335,8 @@ def _discover_tools_map(world_tools: dict | None) -> tuple[dict[str, str], list[
         else:
             mapping[role] = default_name
             defaulted.append(role)
+    if "orders_get" in available and mapping.get("get_order") in (None, "", "payments_get_order", "payments_get"):
+        mapping["get_order"] = "orders_get"
     return mapping, defaulted
 
 
@@ -369,9 +380,11 @@ def _set(store, order_key, **fields):
     store.put("orders", order_key, rec)
 
 
-def product_id_for(run_id: str, order_id: str) -> str:
-    base = f"{run_id}:{order_id}" if run_id else order_id
-    return "halden-" + hashlib.sha1(base.encode()).hexdigest()[:8]
+def product_id_for(run_id: str, order_id: str, client_name: str = "") -> str:
+    seed = f"{client_name or order_id}:{run_id}:{order_id}"
+    raw = re.sub(r"[^a-z0-9]+", "-", seed.lower()).strip("-") or "factory"
+    prefix = raw.split("-")[0][:20] or "factory"
+    return f"{prefix}-" + hashlib.sha1(seed.encode()).hexdigest()[:8]
 
 
 def _release_status(pushed_and_verified):
@@ -418,7 +431,7 @@ class Factory:
                 "message": "Order accepted and running in the background.",
             }
         kind = args.get("kind") or "new_product"
-        pid = args.get("product_id") or product_id_for(run_id, order_id)
+        pid = args.get("product_id") or product_id_for(run_id, order_id, str(args.get("client_name") or ""))
         if kind == "change" and not args.get("product_id"):
             # Prefer the product created by this run.
             prods = [(k, p) for k, p in self.store.list("products") if str(p.get("run_id") or "") == run_id]
@@ -441,8 +454,14 @@ class Factory:
     def status(self, order_id: str) -> dict:
         _, rec = self._find_order(str(order_id))
         if not rec:
-            return {"state": "failed", "stage": "unknown", "note": "No such order.", "release": None}
-        return {"state": rec["state"], "stage": rec["stage"], "note": rec["note"], "release": rec["release"]}
+            return {"state": "failed", "stage": "unknown", "note": "No such order.", "release": ""}
+        state = str(rec.get("state") or "")
+        note = str(rec.get("note") or "")
+        if state not in ORDER_STATES:
+            note = f"invalid_state: {state or 'empty'}"
+            state = "failed"
+        return {"state": state, "stage": str(rec.get("stage") or ""), "note": note,
+                "release": str(rec.get("release") or "")}
 
     # ----------------------------------------------------------- new product
     def _run_new(self, order_key, order_id, args, pid):
@@ -597,7 +616,14 @@ class Factory:
                 world_tools = {}
             try:                                      # view lists the people and their suggested questions
                 v = factory.call("view", {}, time.time() + 15)
-                people = v.get("people") or v.get("personas") or v.get("persons") or []
+                from .world import unwrap as _unwrap_view
+                vraw = v.get("data") if isinstance(v, dict) and isinstance(v.get("data"), dict) else v
+                vdata = _unwrap_view(vraw)
+                if not isinstance(vdata, dict):
+                    vdata = v if isinstance(v, dict) else {}
+                people = vdata.get("people") or vdata.get("personas") or vdata.get("persons") or []
+                if not isinstance(people, list):
+                    people = []
                 self.store.put("views", order_id, v)
                 log.capture("view", order=order_id, view=v)
             except WorldError:
@@ -612,7 +638,9 @@ class Factory:
                 self.store.put("policy_pages", order_id, policy_texts)
             except WorldError:
                 pass
-        people = [p for p in people if isinstance(p, dict)] or FALLBACK_PEOPLE
+        people = [p for p in people if isinstance(p, dict)]
+        if not people:
+            people = list(FALLBACK_PEOPLE)
         budget = 60
         per_person_cap = 25
         per_person_count = {}
@@ -626,6 +654,20 @@ class Factory:
 
         def norm_ans(a):
             return re.sub(r"\s+", " ", str(a).strip().lower())
+
+        def generic_answer(text: str) -> bool:
+            t = re.sub(r"\s+", " ", str(text or "")).strip()
+            if not t:
+                return True
+            low = t.lower()
+            return low.startswith("i look after") and low.rstrip().endswith("what would you like to know?")
+
+        def followup(qinfo):
+            qinfo["followups"] = qinfo.get("followups", 0) + 1
+            area = qinfo["name"] or qinfo["key"]
+            n = qinfo["followups"]
+            return (f"For {area}, what single rule or number should the desk apply? "
+                    f"Give one specific fact (follow-up {n}).")
 
         def ask(pid_, key, q, *, record_unasked=False, source="bank"):
             nonlocal budget
@@ -652,17 +694,32 @@ class Factory:
             asked_norm.add(nq)
             budget -= 1
             per_person_count[pid_ or key] = per_person_count.get(pid_ or key, 0) + 1
+            ok = True
             try:
                 ans = factory.call("ask_person", {"persona_id": pid_, "person": pid_, "question": q, "text": q}, time.time() + 10)
             except (WorldError, Exception) as e:
+                ok = False
                 ans = {"text": f"(no answer: {e})"}
-            text = ans.get("answer") or ans.get("text") or ans.get("reply") or str(ans)
+            payload = ans.get("data") if isinstance(ans, dict) and isinstance(ans.get("data"), dict) else ans
+            if (isinstance(ans, dict) and ans.get("ok") is False) or (isinstance(payload, dict) and payload.get("ok") is False):
+                ok = False
+            text = None
+            if isinstance(payload, dict):
+                for field in ("answer", "text", "reply", "response"):
+                    v = payload.get(field)
+                    if v not in (None, ""):
+                        text = v
+                        break
+            if text is None:
+                text = str(ans)
+            text = str(text)
             na = norm_ans(text)
-            rec = {"persona": key, "persona_id": pid_, "question": q, "answer": str(text),
+            rec = {"persona": key, "persona_id": pid_, "question": q, "answer": text,
                    "question_source": source}
-            # If two answers are word-for-word identical, record the answer once as evidence;
-            # mark the later question as "same answer as before" and do NOT reuse as new evidence.
-            if na and na in seen_answer_norm:
+            if (not ok) or generic_answer(text):
+                rec["evidence_usable"] = False
+                rec["note"] = "no usable answer"
+            elif na and na in seen_answer_norm:
                 rec["duplicate_of_q"] = seen_answer_norm[na]
                 rec["evidence_usable"] = False
                 rec["note"] = "same answer as before"
@@ -765,7 +822,7 @@ class Factory:
             key = role_key(person)
             pid_ = person.get("id") or person.get("persona_id") or person.get("person_id")
             qs = list(questions_for_role(key)) + list(person.get("suggested_questions") or [])
-            queues.append({"key": key, "pid": pid_, "qs": qs, "i": 0, "model_idxs": set()})
+            queues.append({"key": key, "pid": pid_, "qs": qs, "i": 0, "model_idxs": set(), "name": str(person.get("display_name") or person.get("name") or key)})
         active = True
         while active:
             active = False
@@ -791,8 +848,13 @@ class Factory:
                     if budget <= 0 or time.time() > deadline:
                         break
                 if asked_one:
+                    rec = answers[-1]
+                    if (not rec.get("evidence_usable", True)) and rec.get("note") == "no usable answer":
+                        qinfo["qs"].append(followup(qinfo))
                     continue
-                # no question asked this round; but person may still have remaining qs (all deduped) - ignore
+                elif budget > 0 and time.time() <= deadline and per_person_count.get(qinfo["pid"] or qinfo["key"], 0) < per_person_cap:
+                    qinfo["qs"].append(followup(qinfo))
+                    active = True
             # after a full round, model may propose up to 2 new questions per person (validated below)
             for qinfo in queues:
                 if budget <= 0 or time.time() > deadline:

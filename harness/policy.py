@@ -1,5 +1,5 @@
 """
-policy.py - the Halden Trail returns policy as plain, testable code.
+policy.py - the returns policy as plain, testable code.
 
 WHY THIS FILE EXISTS
     Money decisions must be the same every time. So dates, fees, caps and
@@ -70,7 +70,10 @@ class Policy:
 
     def tool(self, role: str) -> str:
         """Resolve a semantic role (e.g. 'refund') to the mold's tool name."""
-        return (self.tools or {}).get(role) or DEFAULT_TOOLS.get(role, role)
+        tools = self.tools or {}
+        if role in tools:
+            return tools.get(role) or ""
+        return DEFAULT_TOOLS.get(role, role)
 
     def window_for(self, delivered: date) -> int:
         """R1 window for an order delivered on `delivered` (holiday rule aware)."""
@@ -107,7 +110,7 @@ class Policy:
                     p[k] = d[k]
             d = p
         raw_tools = d.get("tools") if isinstance(d.get("tools"), dict) else {}
-        tools = {**DEFAULT_TOOLS, **{str(k): str(v) for k, v in raw_tools.items() if v}}
+        tools = {**DEFAULT_TOOLS, **{str(k): str(v) for k, v in raw_tools.items() if v is not None}}
         return Policy(
             version=str(d.get("version", "1.0.0")),
             return_window=int(d.get("return_window", 30)),
@@ -158,7 +161,7 @@ class Case:
     injury: bool = False
     legal: bool = False
     defective: bool = False     # defective / damaged on arrival (R3)
-    wrong_item: bool = False    # Halden's error but not a defect (R5)
+    wrong_item: bool = False    # merchant error but not a defect (R5)
     missing_parts: bool = False # R7
     wants: Optional[str] = None # 'refund' | 'credit' | 'exchange' | None
     # progress of the defect path: None -> try replacement first
@@ -173,12 +176,12 @@ class Decision:
                                 # credit | exchange | offer_credit_or_exchange
     rules: list
     amount: Decimal = D("0")    # item part (cap-checked)
-    shipping: Decimal = D("0")  # shipping fee refunded (only when it is Halden's error)
+    shipping: Decimal = D("0")  # shipping fee refunded (only when it is the merchant's error)
     needs_approval: bool = False
     detail: str = ""
     days: int = 0
     window: int = 0
-    our_error: bool = False     # True = Halden's error: free label, shipping refunded
+    our_error: bool = False     # True = merchant's error: free label, shipping refunded
 
     @property
     def total(self) -> Decimal:

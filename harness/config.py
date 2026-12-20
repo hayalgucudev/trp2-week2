@@ -117,12 +117,12 @@ def allow_unsigned() -> bool:
 
 
 def deliver_budget_seconds() -> float:
-    """How long one delivery may spend retrying a flaky service (deadline is 120s)."""
-    return float(os.environ.get("DELIVER_BUDGET", "40"))
+    """How long one delivery may spend before returning a hand-off answer."""
+    return min(25.0, float(os.environ.get("DELIVER_BUDGET", "25")))
 
 
 def amount_unit() -> str:
-    """The Halden Trail world (2.0.0) uses US CENTS in every tool. Set AMOUNT_UNIT=dollars to change."""
+    """The world (2.0.0) uses US CENTS in every tool. Set AMOUNT_UNIT=dollars to change."""
     return os.environ.get("AMOUNT_UNIT", "cents")
 
 

@@ -205,7 +205,7 @@ class WorldClient:
             return
         try:
             self._rpc("initialize", {"protocolVersion": "2025-03-26", "capabilities": {},
-                                     "clientInfo": {"name": "halden-harness", "version": "0.1.0"}})
+                                     "clientInfo": {"name": "factory-harness", "version": "0.1.0"}})
         except WorldError:
             pass   # stateless servers may not need it
         self._initialized = True
@@ -280,7 +280,7 @@ class WorldClient:
 
     # ---------------- the one function the rest of the code uses ----------------
     def call(self, tool: str, args: dict, deadline: float | None = None):
-        """Call a world tool. Retries 503s with growing waits until `deadline` (unix time)."""
+        """Call a world tool. Retries 503s up to 3 attempts, bounded by `deadline` (unix time)."""
         deadline = deadline or (time.time() + 60)
         wait = 0.5
         attempt = 0
@@ -300,8 +300,6 @@ class WorldClient:
                 is_err = bool(isinstance(res, dict) and res.get("isError"))
                 if isinstance(out, dict) and out.get("ok") is False:
                     is_err = True
-                # Outages may arrive INSIDE an "ok": true envelope. They must be
-                # retried, and a mutating call must never be recorded as done.
                 if _looks_unavailable(out):
                     log.capture("world_call", world=self.label, tool=real, args=send, attempt=attempt,
                                 result=out, is_error=True, unavailable=True)
@@ -316,7 +314,7 @@ class WorldClient:
                 return unwrap(out)
             except WorldUnavailable as e:
                 log.capture("world_retry", world=self.label, tool=tool, attempt=attempt, why=str(e)[:200])
-                if time.time() + wait > deadline:
+                if attempt >= 3 or time.time() + wait > deadline:
                     raise
                 time.sleep(wait)
                 wait = min(wait * 2, 8)

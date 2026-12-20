@@ -414,7 +414,7 @@ class AlternateWorldEndToEnd(unittest.TestCase):
             self.assertTrue(os.path.isdir(os.path.join(product_dir, ".git")))
             self.assertTrue(os.path.exists(os.path.join(product_dir, "issues", "issue-1.md")))
             author = subprocess.check_output(["git", "-C", product_dir, "log", "-1", "--format=%an <%ae>"], text=True).strip()
-            self.assertEqual(author, "Halden Harness <harness@halden.local>")
+            self.assertEqual(author, "Factory Harness <harness@factory.local>")
             msg = subprocess.check_output(["git", "-C", product_dir, "log", "-1", "--format=%s"], text=True).strip()
             self.assertIn("#1 run=ALT-RUN:", msg)
 
