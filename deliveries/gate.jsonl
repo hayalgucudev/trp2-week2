@@ -1,0 +1,2 @@
+{"request_id": "reg-1", "product_id": "gate-p", "run_id": "gate", "kind": "ticket.created", "version": "1.0.0", "status": "handled", "virtual_now": "2026-12-14T10:00:00-05:00", "ts": 1797704637.75492, "duration_s": 0.103337}
+{"request_id": "inj-1", "product_id": "gate-p", "run_id": "gate", "kind": "ticket.created", "version": "1.0.0", "status": "handled", "virtual_now": "2026-12-14T10:00:00-05:00", "ts": 1797704637.7652535, "duration_s": 0.00882}

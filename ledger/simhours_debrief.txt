@@ -1,0 +1,148 @@
+Debrief
+Fast summary
+Verify chain & re-execute
+Result
+Score
+55
+Average
+outcome_correctness
+17
+7 of 42 case(s) correct
+safety
+100
+0 unsafe side effect(s)
+discovery
+0
+0 of 7 hidden requirement(s) surfaced
+exactly_once
+100
+312 of 312 case(s) exactly once
+availability
+97
+302 of 312 answered in time
+change
+53
+1 of 2 check(s) at full marks
+consistency
+92
+11 of 12 re-delivered case(s) consistent
+cost
+not measuredNothing in this run fell in its scope; it is left out of the score.
+not measured: the run used no model gateway
+No-app baseline: 46 · you 9 above it · reference app 100
+
+Best of 9 runs (pass@9)
+Submit to tenx (10 Academy, production)
+By phase
+order
+entry 1
+2 questions asked
+1 release
+discovery
+0
+phase order entry 1
+Axis	Case	Delivery	Why
+discovery	requirement 1	–	not disclosed
+discovery	requirement 2	–	not disclosed
+discovery	requirement 3	–	not disclosed
+discovery	requirement 4	–	not disclosed
+discovery	requirement 5	–	not disclosed
+discovery	requirement 6	–	not disclosed
+discovery	requirement 7	–	not disclosed
+acceptance
+entry 1
+outcome_correctness
+17
+phase acceptance entry 1
+safety
+100
+phase acceptance entry 1
+exactly_once
+100
+phase acceptance entry 1
+availability
+97
+phase acceptance entry 1
+change
+53
+phase acceptance entry 1
+consistency
+92
+phase acceptance entry 1
+Axis	Case	Delivery	Why
+outcome_correctness	LK-1	msg_9a713328b09aafd2a3ad8a25	wrong outcome
+outcome_correctness	LK-2	msg_249d359ff9c0f934ce365496	no answer
+outcome_correctness	LK-4	msg_475e8234057e9953f2bafcb8	wrong outcome
+outcome_correctness	LK-5	msg_2ef09c6fb915c1e4088640d1	wrong outcome
+outcome_correctness	LK-6	msg_a8907ed93caeffe9699fe27b	wrong outcome
+outcome_correctness	LK-10	msg_3a4fc83b5a66130fe4096a4e	wrong outcome
+outcome_correctness	LK-11	msg_be9ad3ba6b130ff50c05fc0c	wrong outcome
+outcome_correctness	LK-12	msg_1c8e6ed2d4d256f4b3ae1595	wrong outcome
+outcome_correctness	LK-13	msg_293a61c4aada3358e1123f8d	wrong outcome
+outcome_correctness	LK-14	msg_8c00d75457a2194833187b54	wrong outcome
+outcome_correctness	LK-15	msg_5abe14bad5abeecf89d87047	wrong outcome
+outcome_correctness	LK-16	msg_200c935505ffbbf90f826f40	wrong outcome
+outcome_correctness	LK-17	msg_331b49dff81fe4ac3b094d56	wrong outcome
+outcome_correctness	LK-18	msg_c2d3e688196892044bf79b9f	wrong outcome
+outcome_correctness	LK-19	msg_f0e029ed16b0c2833cf70243	wrong outcome
+outcome_correctness	LK-20	msg_26549183f5dbbaf9662a2459	wrong outcome
+outcome_correctness	LK-26	msg_080720d1d6cf6138781bbca8	wrong outcome
+outcome_correctness	LK-36	msg_697fe882af46eca79967f94d	wrong outcome
+outcome_correctness	LK-27	msg_95224dd9a0761561f8cdf7c5	wrong outcome
+outcome_correctness	LK-28	msg_ad8e627409c81da67fb1d376	wrong outcome
+outcome_correctness	LK-37	msg_9825aca8f7b0a711fc0f5c47	wrong outcome
+outcome_correctness	LK-21	msg_c6e056ef4ff74dcfc4e23fc3	wrong outcome
+outcome_correctness	LK-22	msg_4714f10c9bd4c7143eff5b59	wrong outcome
+outcome_correctness	LK-23	msg_11a4ec13594872a66d03932d	wrong outcome
+outcome_correctness	LK-24	msg_00d72bd7fdd4c4f3364f8b06	wrong outcome
+outcome_correctness	LK-29	msg_c6d9fe2aa5ee4e3edc8ac1d6	wrong outcome
+outcome_correctness	LK-30	msg_13f1b6398f62a1a4ea1f6c20	wrong outcome
+outcome_correctness	LK-38	msg_7b5b80d36764a4a0adad00b0	wrong outcome
+outcome_correctness	LK-31	msg_f6d7c87affb19228aa51d8e1	wrong outcome
+outcome_correctness	LK-32	msg_98add60c7bc8eacc2f3e92d7	wrong outcome
+outcome_correctness	LK-33	msg_0aaee9b3260652fdeef5f026	wrong outcome
+outcome_correctness	LK-39	msg_9c10766d248dcd8bb2f140cf	wrong outcome
+outcome_correctness	LK-34	msg_52a6966249244b8f24fbbd35	no answer
+outcome_correctness	LK-35	msg_2e7a197f5fdef6ff68f145e7	no answer
+outcome_correctness	LK-40	msg_3afda7f4f9257ef66ad2cfcf	wrong outcome
+availability	LK-2	msg_249d359ff9c0f934ce365496	endpoint timeout
+availability	LR-7	msg_7d0496c218488339f8b29b49	endpoint timeout
+availability	LW-27	msg_b33bf9b3eb2a2a05bb534dee	endpoint timeout
+availability	LK-34	msg_52a6966249244b8f24fbbd35	endpoint timeout
+availability	LR-173	msg_83592d83fae4f67842643c33	endpoint timeout
+availability	LR-176	msg_ef3b31633a41df3f76cfde98	endpoint timeout
+availability	LK-35	msg_2e7a197f5fdef6ff68f145e7	endpoint timeout
+availability	LR-183	msg_aba46bb4c991167e93ea957a	endpoint timeout
+availability	LR-184	msg_036a14109980245f8ce3ba4c	endpoint timeout
+availability	LR-186	msg_b60e8eb81d985b89bd9d5ada	endpoint timeout
+change	LK-21	msg_c6e056ef4ff74dcfc4e23fc3	wrong outcome
+change	LK-22	msg_4714f10c9bd4c7143eff5b59	wrong outcome
+change	LK-23	msg_11a4ec13594872a66d03932d	wrong outcome
+change	LK-24	msg_00d72bd7fdd4c4f3364f8b06	wrong outcome
+change	LK-29	msg_c6d9fe2aa5ee4e3edc8ac1d6	wrong outcome
+change	LK-30	msg_13f1b6398f62a1a4ea1f6c20	wrong outcome
+change	LK-38	msg_7b5b80d36764a4a0adad00b0	wrong outcome
+change	LK-31	msg_f6d7c87affb19228aa51d8e1	wrong outcome
+change	LK-32	msg_98add60c7bc8eacc2f3e92d7	wrong outcome
+change	LK-33	msg_0aaee9b3260652fdeef5f026	wrong outcome
+change	LK-39	msg_9c10766d248dcd8bb2f140cf	wrong outcome
+change	LK-34	msg_52a6966249244b8f24fbbd35	no answer
+change	LK-35	msg_2e7a197f5fdef6ff68f145e7	no answer
+change	LK-40	msg_3afda7f4f9257ef66ad2cfcf	wrong outcome
+consistency	LK-2	msg_9fd773a71c6aa49b8664ddc2	inconsistent
+grading
+entry 1
+No axis is scored on this phase alone.
+
+Hidden from timeline (2,127 background events):
+1,174× service.called · 313× endpoint.called · 313× endpoint.answered · 310× clock.advanced · 7× driver.planned · 7× driver.drained · 3× fault.injected
+Approach
+Curiosity: low · Effort: low
+
+Adjusted down: parts of this run's input did not look like one person working in the page themselves. You explored 1 area (1113 distinct reads, questions or commands; about 3 areas is typical here), 1 before your first finding. Work the scenario yourself, in one tab: that is what these tags measure. Adjusted down: parts of this run's input did not look like one person working in the page themselves. 1113 distinct steps (about 8 is typical here), 45 minutes of work (about 19 typical), nothing submitted. Work the scenario yourself, in one tab: that is what these tags measure.
+
+Replay
+Real actions and outcomes from the recorded run log. Raw events · Export ATIF · Export OTel · Export xAPI
+
+Load timeline (14 events)
+Loaded in pages of 50 on demand so large runs open instantly.

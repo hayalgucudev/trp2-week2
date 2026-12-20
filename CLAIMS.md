@@ -29,6 +29,12 @@ Every claim below cites its backing file in this repository. Anything unmeasured
 - **No skip/pause/cancel/address/swap/invoice rules**: the harness has no skip, pause, cancel, address-change, meal-swap, or invoice rules; such tickets are recognised by conservative keyword matching (`ticket_domain` in `harness/intent.py`) and handed to a person (`hand_to_person`) with the category named (`unmodeled rule: <domain>`). The keyword list is not exhaustive.
 - **Unmodeled discovery rules (not a live-traffic claim)**: `unmodeled_rules` are recorded in `mold.json`/`MOLD.md` with conversation evidence, and `decide()` hands off to a person when `Case.unmodeled_rule` is set. `desk.py` now sets `Case.unmodeled_rule` from ticket text only for the seven keyword domains in `ticket_domain` (`allergen`, `skip`, `pause`, `cancel_subscription`, `address_change`, `meal_swap`, `invoice`); other unmodeled rules found in discovery are recorded in the mold only.
 - **No Friday run recorded yet**: RELEASES.md and RESULTS.md have zero live Friday entries until a real run completes and tools/make_records.py is run on its output. The Friday scenario was not visible in Sim Hours when last checked (18 Dec 2026).
+- **Sim Hours real run (debrief `ledger\simhours_debrief.txt`): discovery used hardcoded Halden personas instead of the real ones, so 0 of 7 requirements surfaced.**
+- **Sim Hours real run (debrief `ledger\simhours_debrief.txt`): the order lookup did not map Larkspur's order tool, so missing-item tickets were handed to a person (R11).**
+- **Sim Hours real run (debrief `ledger\simhours_debrief.txt`): 10 endpoint timeouts from long retry loops.**
+- **Fixes for the discovery/persona, order-tool mapping, and retry-timeout gaps above are in commit 2fc9483, made after the run and NOT tested live (order tests use a synthetic fixture).**
+- **Sim Hours real run: product repos were created by a person, not the harness.**
+- **Sim Hours real run: product id prefix was "halden" in this run.**
 
 ## Note to Client: What You Need to Trust This Harness
 
